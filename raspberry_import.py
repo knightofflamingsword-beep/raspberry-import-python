@@ -363,9 +363,10 @@ def local_manifest(job):
 
 def manifest_for_names(directory, names):
     records = []
+    root_dev = os.lstat(directory).st_dev
     for n in names:
         top = directory / n
-        if not top.exists():
+        if not os.path.lexists(top):
             continue
         if top.is_symlink():
             return b"INVALID_SYMLINK"
