@@ -31,7 +31,7 @@ def manifest_for_names(directory, names):
             return b"INVALID_SYMLINK"
         if top.is_file():
             digest = hashlib.sha256(top.read_bytes()).hexdigest()
-            records.append(digest.encode() + b"  " + os.fsencode("./" + name) + b"\\0")
+            records.append(digest.encode() + b"  " + os.fsencode("./" + name) + b"\0")
             continue
         for current, dirs, files in os.walk(top, followlinks=False):
             path = Path(current)
@@ -49,7 +49,7 @@ def manifest_for_names(directory, names):
                     continue
                 digest = hashlib.sha256(item.read_bytes()).hexdigest()
                 relative = os.fsencode("./" + os.path.relpath(item, directory))
-                records.append(digest.encode() + b"  " + relative + b"\\0")
+                records.append(digest.encode() + b"  " + relative + b"\0")
     records.sort()
     return b"".join(records)
 
