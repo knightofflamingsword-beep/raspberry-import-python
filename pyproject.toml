@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "raspberry-import"
+version = "0.1.0"
+description = "Safe SSH + rsync importer for Raspberry Pi storage volumes"
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [{ name = "knightofflamingsword-beep" }]
+dependencies = []
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[project.scripts]
+raspberry-import = "raspberry_import:main"
+
+[tool.setuptools]
+py-modules = ["raspberry_import"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
