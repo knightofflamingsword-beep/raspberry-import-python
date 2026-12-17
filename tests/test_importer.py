@@ -398,19 +398,31 @@ def test_publish_remote_uses_timeout_and_maps_conflict(monkeypatch, tmp_path):
 
 
 def test_rsync_always_uses_absolute_source_path_for_colon_directory(monkeypatch, tmp_path):
+    import io
+
     base = tmp_path / "source:colon"
     job = base / ".dl" / "job.example"
     job.mkdir(parents=True)
     remote = ri.SshRemote(ri.Config(import_src_dir=base))
     seen = {}
 
-    def fake_run(cmd, **kwargs):
-        seen["cmd"] = cmd
-        # Progress and rsync diagnostics must remain visible on the terminal.
-        assert "capture_output" not in kwargs
-        return subprocess.CompletedProcess(cmd, 0)
+    class FakeProcess:
+        stderr = io.BytesIO()
 
-    monkeypatch.setattr(ri.subprocess, "run", fake_run)
+        @staticmethod
+        def wait():
+            return 0
+
+    def fake_popen(cmd, **kwargs):
+        seen["cmd"] = cmd
+        seen["kwargs"] = kwargs
+        # Progress remains attached to stdout; stderr is consumed as a stream.
+        assert "capture_output" not in kwargs
+        assert kwargs["stderr"] == ri.subprocess.PIPE
+        assert "stdout" not in kwargs
+        return FakeProcess()
+
+    monkeypatch.setattr(ri.subprocess, "Popen", fake_popen)
     assert remote.rsync_transfer(job, "/mnt/disk-a", "/mnt/disk-a/.dl-import/staging/job.example", UUID_A)
     source_arg = seen["cmd"][-2]
     assert source_arg.startswith("/") and source_arg.endswith("/")
@@ -747,7 +759,20 @@ def _remote_script_bin(tmp_path: Path) -> Path:
     bin_dir.mkdir(exist_ok=True)
     scripts = {
         "mountpoint": """#!/bin/sh
-[ "$1" = "-q" ] && [ -d "$2" ]
+[ "$1" = "-q" ] || exit 2
+if [ "${FAKE_NOT_MOUNTPOINT_TARGET:-}" = "$2" ]; then
+    exit 1
+fi
+if [ "${FAKE_MOUNTPOINT_SKIP_SCAN_TARGET:-}" = "$2" ]; then
+    marker="${FAKE_MOUNTPOINT_STATE_FILE:-}"
+    if [ -n "$marker" ]; then
+        if [ -e "$marker" ]; then
+            exit 1
+        fi
+        : > "$marker"
+    fi
+fi
+[ -d "$2" ]
 """,
         "findmnt": """#!/bin/sh
 target=""
@@ -759,8 +784,16 @@ while [ "$#" -gt 0 ]; do
     shift
 done
 [ "$target" = "." ] && target="$(pwd)"
+if [ "${FAKE_FINDMNT_FAIL_TARGET:-}" = "$target" ]; then
+    echo "simulated findmnt failure for $target" >&2
+    exit 41
+fi
+if [ "${FAKE_FINDMNT_EMPTY_TARGET:-}" = "$target" ]; then
+    exit 0
+fi
 if [ "$target" = "/" ]; then
-    echo "ROOT-UUID-000"
+    [ "${FAKE_ROOT_UUID_EMPTY:-0}" = "1" ] && exit 0
+    echo "${FAKE_ROOT_UUID:-ROOT-UUID-000}"
     exit 0
 fi
 current="$target"
@@ -787,10 +820,13 @@ exit 0
     return bin_dir
 
 
-def _run_remote_bash(tmp_path: Path, script: str, args: list[str]):
+def _run_remote_bash(
+    tmp_path: Path, script: str, args: list[str], extra_env: dict[str, str] | None = None
+):
     bin_dir = _remote_script_bin(tmp_path)
     env = os.environ.copy()
     env["PATH"] = str(bin_dir) + os.pathsep + env["PATH"]
+    env.update(extra_env or {})
     return subprocess.run(
         ["bash", "-s", "--", *map(str, args)],
         input=script.encode(), capture_output=True, env=env,
@@ -955,3 +991,299 @@ def test_remote_publish_reports_path_escape_without_touching_outside_data(tmp_pa
     assert outside_payload.read_bytes() == b"keep outside"
     assert not (dest / "precious.bin").exists()
 
+
+
+# Post-rename recovery and explicit remote mount lookup diagnostics.
+
+def test_import_status_write_failure_after_rename_reports_queue_path_and_resumes(
+    tmp_path, monkeypatch, capsys
+):
+    src, base, cfg, _remote, importer = make_importer(
+        tmp_path, monkeypatch, keep_local=True, volumes=1
+    )
+    first = src / "a-first.bin"
+    second = src / "b-second.bin"
+    first.write_bytes(b"first payload")
+    second.write_bytes(b"second payload")
+    original_set_status = importer.store.set_status
+    failed_once = False
+
+    def fail_first_ready(name, status):
+        nonlocal failed_once
+        if status == ri.Status.READY and not failed_once:
+            failed_once = True
+            raise OSError("disk full")
+        return original_set_status(name, status)
+
+    monkeypatch.setattr(importer.store, "set_status", fail_first_ready)
+    assert not importer.import_local()
+
+    output = capsys.readouterr().err
+    assert "Исходный путь:" in output
+    assert str(first) in output
+    assert "Фактический путь:" in output
+    assert "disk full" in output
+    assert "Объект не перемещался обратно" in output
+    jobs = importer.store.jobs()
+    first_job = next(cfg.dl_dir / name for name in jobs if (cfg.dl_dir / name / first.name).exists())
+    assert not first.exists()
+    assert (first_job / first.name).read_bytes() == b"first payload"
+    # The failure of the first item does not stop the next one.
+    assert not second.exists()
+    assert (base / "disk-a" / cfg.remote_download_dir / second.name).read_bytes() == b"second payload"
+
+    monkeypatch.setattr(importer.store, "set_status", original_set_status)
+    assert importer.resume_pending()
+    assert (base / "disk-a" / cfg.remote_download_dir / first.name).read_bytes() == b"first payload"
+    assert (first_job / first.name).read_bytes() == b"first payload"
+
+
+def test_import_failure_before_rename_says_original_is_still_in_place(
+    tmp_path, monkeypatch, capsys
+):
+    src, _base, _cfg, _remote, importer = make_importer(tmp_path, monkeypatch)
+    original = src / "still-here.bin"
+    original.write_bytes(b"keep me")
+
+    def fail_state_write(_name, _state):
+        raise OSError("disk full before rename")
+
+    monkeypatch.setattr(importer.store, "write", fail_state_write)
+    assert not importer.import_local()
+    output = capsys.readouterr().err
+    assert "Исходный объект остался на месте" in output
+    assert str(original) in output
+    assert original.read_bytes() == b"keep me"
+    assert importer.store.jobs() == []
+
+
+@pytest.mark.parametrize(
+    "failure, expected",
+    [
+        ("missing_base", b"disk base directory is missing"),
+        ("missing_disk", b"disk directory is missing"),
+        ("not_mounted", b"not a mount point"),
+        ("findmnt_failed", b"cannot read filesystem UUID"),
+        ("empty_uuid", b"returned no filesystem UUID"),
+        ("invalid_uuid", b"invalid filesystem UUID"),
+        ("root_findmnt_failed", b"root mount point /"),
+        ("root_uuid_empty", b"returned no filesystem UUID for root"),
+        ("root_uuid_equals_disk", b"refusing root filesystem UUID"),
+        ("candidate_findmnt_failed", b"cannot read filesystem UUID for mounted disk candidate"),
+        ("candidate_uuid_empty", b"returned no filesystem UUID for mounted disk candidate"),
+        ("candidate_uuid_invalid", b"invalid filesystem UUID"),
+        ("not_in_mount_scan", b"no unique mounted disk found"),
+        ("duplicate_uuid", b"multiple mounted disk paths"),
+    ],
+)
+def test_s_get_uuid_reports_each_failure_branch(tmp_path, failure, expected):
+    base = tmp_path / "mnt"
+    mount = base / "disk-a"
+    extra_env = {}
+    if failure != "missing_base":
+        base.mkdir()
+    if failure not in {"missing_base", "missing_disk"}:
+        mount.mkdir()
+        (mount / ".uuid").write_text(UUID_A)
+    if failure == "not_mounted":
+        extra_env["FAKE_NOT_MOUNTPOINT_TARGET"] = str(mount)
+    elif failure == "findmnt_failed":
+        extra_env["FAKE_FINDMNT_FAIL_TARGET"] = str(mount)
+    elif failure == "empty_uuid":
+        extra_env["FAKE_FINDMNT_EMPTY_TARGET"] = str(mount)
+    elif failure == "invalid_uuid":
+        (mount / ".uuid").write_text("-")
+    elif failure == "root_findmnt_failed":
+        extra_env["FAKE_FINDMNT_FAIL_TARGET"] = "/"
+    elif failure == "root_uuid_empty":
+        extra_env["FAKE_FINDMNT_EMPTY_TARGET"] = "/"
+    elif failure == "root_uuid_equals_disk":
+        extra_env["FAKE_ROOT_UUID"] = UUID_A
+    elif failure == "candidate_findmnt_failed":
+        candidate = base / "disk-b"
+        candidate.mkdir()
+        (candidate / ".uuid").write_text(UUID_B)
+        extra_env["FAKE_FINDMNT_FAIL_TARGET"] = str(candidate)
+    elif failure == "candidate_uuid_empty":
+        candidate = base / "disk-b"
+        candidate.mkdir()
+        (candidate / ".uuid").write_text(UUID_B)
+        extra_env["FAKE_FINDMNT_EMPTY_TARGET"] = str(candidate)
+    elif failure == "candidate_uuid_invalid":
+        candidate = base / "disk-b"
+        candidate.mkdir()
+        (candidate / ".uuid").write_text("-")
+    elif failure == "not_in_mount_scan":
+        extra_env["FAKE_MOUNTPOINT_SKIP_SCAN_TARGET"] = str(mount)
+        extra_env["FAKE_MOUNTPOINT_STATE_FILE"] = str(tmp_path / "mountpoint-called")
+    elif failure == "duplicate_uuid":
+        duplicate = base / "disk-b"
+        duplicate.mkdir()
+        (duplicate / ".uuid").write_text(UUID_A)
+
+    result = _run_remote_bash(tmp_path, ri.S_GET_UUID, [str(mount)], extra_env)
+    assert result.returncode != 0
+    assert result.stdout == b""
+    assert expected in result.stderr, result.stderr.decode(errors="replace")
+
+
+def test_s_get_uuid_success_keeps_stdout_format(tmp_path):
+    base = tmp_path / "mnt"
+    base.mkdir()
+    mount = _remote_volume(tmp_path)
+    result = _run_remote_bash(tmp_path, ri.S_GET_UUID, [str(mount)])
+    assert result.returncode == 0, result.stderr.decode(errors="replace")
+    assert result.stdout == f"{UUID_A}\n".encode()
+    assert result.stderr == b""
+
+
+@pytest.mark.parametrize(
+    "failure, expected",
+    [
+        ("missing_base", b"disk base directory is missing"),
+        ("invalid_uuid", b"invalid filesystem UUID requested"),
+        ("root_findmnt_failed", b"root mount point /"),
+        ("root_uuid_empty", b"returned no filesystem UUID"),
+        ("root_uuid_requested", b"refusing to resolve root filesystem UUID"),
+        ("not_found", b"no mounted disk under"),
+        ("candidate_findmnt_failed", b"cannot read filesystem UUID for mounted disk candidate"),
+        ("candidate_uuid_empty", b"returned no filesystem UUID for mounted disk candidate"),
+        ("candidate_uuid_invalid", b"invalid filesystem UUID"),
+        ("duplicate_uuid", b"multiple mounted disks under"),
+    ],
+)
+def test_s_find_mount_reports_each_failure_branch(tmp_path, failure, expected):
+    base = tmp_path / "mnt"
+    wanted = UUID_A
+    extra_env = {}
+    if failure != "missing_base":
+        base.mkdir()
+    if failure not in {"missing_base", "not_found", "invalid_uuid",
+                       "root_findmnt_failed", "root_uuid_empty", "root_uuid_requested"}:
+        first = base / "disk-a"
+        first.mkdir()
+        (first / ".uuid").write_text(UUID_A)
+    if failure == "invalid_uuid":
+        wanted = "not/a/uuid"
+    elif failure == "root_findmnt_failed":
+        extra_env["FAKE_FINDMNT_FAIL_TARGET"] = "/"
+    elif failure == "root_uuid_empty":
+        extra_env["FAKE_FINDMNT_EMPTY_TARGET"] = "/"
+    elif failure == "root_uuid_requested":
+        wanted = "ROOT-UUID-000"
+    elif failure == "candidate_findmnt_failed":
+        extra_env["FAKE_FINDMNT_FAIL_TARGET"] = str(first)
+    elif failure == "candidate_uuid_empty":
+        extra_env["FAKE_FINDMNT_EMPTY_TARGET"] = str(first)
+    elif failure == "candidate_uuid_invalid":
+        (first / ".uuid").write_text("-")
+    elif failure == "duplicate_uuid":
+        second = base / "disk-b"
+        second.mkdir()
+        (second / ".uuid").write_text(UUID_A)
+
+    result = _run_remote_bash(tmp_path, ri.S_FIND_MOUNT, [str(base), wanted], extra_env)
+    assert result.returncode != 0
+    assert result.stdout == b""
+    assert expected in result.stderr, result.stderr.decode(errors="replace")
+
+
+def test_s_find_mount_success_keeps_stdout_format(tmp_path):
+    base = tmp_path / "mnt"
+    base.mkdir()
+    _remote_volume(tmp_path, "disk-a")
+    result = _run_remote_bash(tmp_path, ri.S_FIND_MOUNT, [str(base), UUID_A])
+    assert result.returncode == 0, result.stderr.decode(errors="replace")
+    assert result.stdout == b"disk-a\n"
+    assert result.stderr == b""
+
+
+def test_rsync_stderr_is_streamed_and_retained_for_final_failure_message(
+    tmp_path, monkeypatch, capsys
+):
+    import io
+
+    remote = ri.SshRemote(ri.Config(tmp_path))
+    fake_stream = io.BytesIO(b"warning: file vanished\nrsync: connection reset\n")
+
+    class FakeProcess:
+        def __init__(self):
+            self.stderr = fake_stream
+
+        def wait(self):
+            return 23
+
+        def poll(self):
+            return 23
+
+        def terminate(self):
+            raise AssertionError("normal completion must not terminate")
+
+        def kill(self):
+            raise AssertionError("normal completion must not kill")
+
+    captured = {}
+
+    def fake_popen(command, **kwargs):
+        captured["command"] = command
+        captured["kwargs"] = kwargs
+        return FakeProcess()
+
+    monkeypatch.setattr(ri.subprocess, "Popen", fake_popen)
+    job = tmp_path / "job"
+    job.mkdir()
+    assert not remote.rsync_transfer(job, "/mnt/disk-a", "/mnt/disk-a/staging/job", UUID_A)
+
+    stderr = capsys.readouterr().err
+    assert "rsync: warning: file vanished" in stderr
+    assert "rsync: rsync: connection reset" in stderr
+    assert remote.last_warnings == ["warning: file vanished", "rsync: connection reset"]
+    assert "warning: file vanished" in remote.last_error
+    assert "connection reset" in remote.last_error
+    assert "returncode" not in captured["kwargs"]
+    assert captured["kwargs"]["stderr"] == ri.subprocess.PIPE
+
+
+def test_rsync_child_is_terminated_when_importer_is_interrupted(tmp_path, monkeypatch):
+    remote = ri.SshRemote(ri.Config(tmp_path))
+
+    class InterruptedStream:
+        closed = False
+
+        def __iter__(self):
+            raise SystemExit(130)
+
+        def close(self):
+            self.closed = True
+
+    class FakeProcess:
+        def __init__(self):
+            self.stderr = InterruptedStream()
+            self.terminated = False
+            self.waited = False
+
+        def poll(self):
+            return None if not self.terminated else -15
+
+        def terminate(self):
+            self.terminated = True
+
+        def wait(self, timeout=None):
+            self.waited = True
+            return -15
+
+        def kill(self):
+            raise AssertionError("terminate should be sufficient")
+
+    process = FakeProcess()
+    monkeypatch.setattr(ri.subprocess, "Popen", lambda *_args, **_kwargs: process)
+    job = tmp_path / "job"
+    job.mkdir()
+
+    with pytest.raises(SystemExit) as exc:
+        remote.rsync_transfer(job, "/mnt/disk-a", "/mnt/disk-a/staging/job", UUID_A)
+
+    assert exc.value.code == 130
+    assert process.terminated
+    assert process.waited
+    assert process.stderr.closed

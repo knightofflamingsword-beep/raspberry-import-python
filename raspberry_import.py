@@ -521,38 +521,132 @@ normalize_uint() {
 S_GET_UUID = r"""
 set -euo pipefail
 mount="$1"; base="${mount%/*}"
-[[ -d "$base" && ! -L "$base" && -d "$mount" && ! -L "$mount" ]] || exit 1
-mountpoint -q "$mount" || exit 1
-uuid=$(findmnt -n -o UUID --target "$mount" | awk 'NF {print $1; exit}')
-root_uuid=$(findmnt -n -o UUID --target / | awk 'NF {print $1; exit}')
-[[ "$uuid" =~ ^[A-Za-z0-9._:-]+$ && "$uuid" != "-" && "$uuid" != "none" && "$uuid" != "N/A" ]] || exit 1
-[[ -n "$root_uuid" && "$uuid" != "$root_uuid" ]] || exit 1
-matches=0; shopt -s nullglob
+
+if [[ ! -d "$base" || -L "$base" ]]; then
+  echo "disk base directory is missing or unsafe: $base" >&2
+  exit 1
+fi
+if [[ ! -d "$mount" || -L "$mount" ]]; then
+  echo "disk directory is missing or unsafe: $mount" >&2
+  exit 1
+fi
+if ! mountpoint -q "$mount"; then
+  echo "disk directory is not a mount point: $mount" >&2
+  exit 1
+fi
+if ! uuid=$(findmnt -n -o UUID --target "$mount" | awk 'NF {print $1; exit}'); then
+  echo "cannot read filesystem UUID for mount point: $mount" >&2
+  exit 1
+fi
+if [[ -z "$uuid" ]]; then
+  echo "findmnt returned no filesystem UUID for mount point: $mount" >&2
+  exit 1
+fi
+if [[ ! "$uuid" =~ ^[A-Za-z0-9._:-]+$ || "$uuid" == "-" || "$uuid" == "none" || "$uuid" == "N/A" ]]; then
+  echo "invalid filesystem UUID '$uuid' for mount point: $mount" >&2
+  exit 1
+fi
+if ! root_uuid=$(findmnt -n -o UUID --target / | awk 'NF {print $1; exit}'); then
+  echo "cannot read filesystem UUID for root mount point /" >&2
+  exit 1
+fi
+if [[ -z "$root_uuid" ]]; then
+  echo "findmnt returned no filesystem UUID for root mount point /" >&2
+  exit 1
+fi
+if [[ "$uuid" == "$root_uuid" ]]; then
+  echo "refusing root filesystem UUID $uuid at disk path: $mount" >&2
+  exit 1
+fi
+
+matches=0
+shopt -s nullglob
 for c in "$base"/*; do
   [[ -d "$c" && ! -L "$c" ]] || continue
-  mountpoint -q "$c" || continue
-  cu=$(findmnt -n -o UUID --target "$c" | awk 'NF {print $1; exit}') || continue
-  [[ "$cu" == "$uuid" ]] && matches=$((matches+1))
+  if mountpoint -q "$c"; then
+    if ! cu=$(findmnt -n -o UUID --target "$c" | awk 'NF {print $1; exit}'); then
+      echo "cannot read filesystem UUID for mounted disk candidate: $c" >&2
+      exit 1
+    fi
+    if [[ -z "$cu" ]]; then
+      echo "findmnt returned no filesystem UUID for mounted disk candidate: $c" >&2
+      exit 1
+    fi
+    if [[ ! "$cu" =~ ^[A-Za-z0-9._:-]+$ || "$cu" == "-" || "$cu" == "none" || "$cu" == "N/A" ]]; then
+      echo "invalid filesystem UUID '$cu' for mounted disk candidate: $c" >&2
+      exit 1
+    fi
+    [[ "$cu" == "$uuid" ]] && matches=$((matches+1))
+  fi
 done
-(( matches == 1 )) || exit 1
+if (( matches == 0 )); then
+  echo "no unique mounted disk found under $base for filesystem UUID $uuid" >&2
+  exit 1
+fi
+if (( matches > 1 )); then
+  echo "multiple mounted disk paths under $base use filesystem UUID $uuid ($matches matches)" >&2
+  exit 1
+fi
 printf '%s\n' "$uuid"
 """
 
 S_FIND_MOUNT = r"""
 set -euo pipefail
 base="$1"; wanted="$2"
-[[ -d "$base" && ! -L "$base" ]] || exit 1
-root_uuid=$(findmnt -n -o UUID --target / | awk 'NF {print $1; exit}')
-[[ -n "$root_uuid" && "$wanted" != "$root_uuid" ]] || exit 1
-matches=0; found=""; shopt -s nullglob
+
+if [[ ! -d "$base" || -L "$base" ]]; then
+  echo "disk base directory is missing or unsafe: $base" >&2
+  exit 1
+fi
+if [[ ! "$wanted" =~ ^[A-Za-z0-9._:-]+$ || "$wanted" == "-" || "$wanted" == "none" || "$wanted" == "N/A" ]]; then
+  echo "invalid filesystem UUID requested for mount lookup: $wanted" >&2
+  exit 1
+fi
+if ! root_uuid=$(findmnt -n -o UUID --target / | awk 'NF {print $1; exit}'); then
+  echo "cannot read filesystem UUID for root mount point / while searching for $wanted" >&2
+  exit 1
+fi
+if [[ -z "$root_uuid" ]]; then
+  echo "findmnt returned no filesystem UUID for root mount point / while searching for $wanted" >&2
+  exit 1
+fi
+if [[ "$wanted" == "$root_uuid" ]]; then
+  echo "refusing to resolve root filesystem UUID $wanted under $base" >&2
+  exit 1
+fi
+
+matches=0
+found=""
+shopt -s nullglob
 for m in "$base"/*; do
   [[ -d "$m" && ! -L "$m" ]] || continue
-  mountpoint -q "$m" || continue
-  u=$(findmnt -n -o UUID --target "$m" | awk 'NF {print $1; exit}') || continue
-  [[ "$u" =~ ^[A-Za-z0-9._:-]+$ && "$u" != "-" && "$u" != "none" && "$u" != "N/A" ]] || continue
-  if [[ "$u" == "$wanted" ]]; then matches=$((matches+1)); found="${m##*/}"; fi
+  if mountpoint -q "$m"; then
+    if ! u=$(findmnt -n -o UUID --target "$m" | awk 'NF {print $1; exit}'); then
+      echo "cannot read filesystem UUID for mounted disk candidate: $m (wanted $wanted)" >&2
+      exit 1
+    fi
+    if [[ -z "$u" ]]; then
+      echo "findmnt returned no filesystem UUID for mounted disk candidate: $m (wanted $wanted)" >&2
+      exit 1
+    fi
+    if [[ ! "$u" =~ ^[A-Za-z0-9._:-]+$ || "$u" == "-" || "$u" == "none" || "$u" == "N/A" ]]; then
+      echo "invalid filesystem UUID '$u' for mounted disk candidate: $m" >&2
+      exit 1
+    fi
+    if [[ "$u" == "$wanted" ]]; then
+      matches=$((matches+1))
+      found="${m##*/}"
+    fi
+  fi
 done
-(( matches == 1 )) || exit 1
+if (( matches == 0 )); then
+  echo "no mounted disk under $base has filesystem UUID $wanted" >&2
+  exit 1
+fi
+if (( matches > 1 )); then
+  echo "multiple mounted disks under $base have filesystem UUID $wanted ($matches matches)" >&2
+  exit 1
+fi
 printf '%s\n' "$found"
 """
 
@@ -934,19 +1028,41 @@ class SshRemote:
         if self.cfg.rsync_checksum:
             opts += ["--checksum"]
         opts += ["--rsync-path=" + rsync_remote_wrapper(mount, uuid)]
-        # Keep progress attached to stdout and replay stderr with safe decoding.
-        r = subprocess.run(["rsync", *opts, src + "/", f"{self.cfg.remote}:{stage}/"],
-                           stderr=subprocess.PIPE)
-        stderr = getattr(r, "stderr", b"") or b""
-        detail = stderr.decode(errors="replace").strip() if isinstance(stderr, bytes) else str(stderr).strip()
-        if r.returncode != 0:
-            self.last_error = f"rsync: передача завершилась с кодом {r.returncode}"
-            if detail:
-                self.last_error += f": {detail}"
+
+        self.last_warnings: list[str] = []
+        process = subprocess.Popen(
+            ["rsync", *opts, src + "/", f"{self.cfg.remote}:{stage}/"],
+            stderr=subprocess.PIPE,
+        )
+        try:
+            if process.stderr is not None:
+                for raw_line in process.stderr:
+                    line = raw_line.decode(errors="replace").rstrip("\r\n")
+                    if line:
+                        self.last_warnings.append(line)
+                        err(f"rsync: {line}")
+            returncode = process.wait()
+        except BaseException:
+            # SIGINT/SIGTERM handlers exit through SystemExit. Do not leave rsync
+            # running in the background after the importer has been interrupted.
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+            raise
+        finally:
+            if process.stderr is not None:
+                process.stderr.close()
+
+        if returncode != 0:
+            self.last_error = f"rsync: передача завершилась с кодом {returncode}"
+            if self.last_warnings:
+                self.last_error += "\nВывод rsync:\n" + "\n".join(self.last_warnings)
             return False
         self.last_error = ""
-        if detail:
-            err(f"rsync: {detail}")
         return True
 
 
@@ -1216,6 +1332,26 @@ class Importer:
             log(f"Предыдущие задания: ошибок — {errors}, требуют внимания — {stale}.")
         return errors == 0 and stale == 0
 
+    def _discard_empty_import_job(self, name: str, job: Path) -> None:
+        try:
+            self.store.remove(name)
+        except OSError:
+            pass
+        try:
+            job.rmdir()
+        except OSError:
+            pass
+
+    def _find_queued_item_path(self, item: Path) -> Optional[Path]:
+        try:
+            for name in self.store.jobs():
+                candidate = self.cfg.dl_dir / name / item.name
+                if lexists(candidate):
+                    return candidate
+        except OSError:
+            return None
+        return None
+
     def _import_item(self, item: Path) -> tuple[int, int]:
         if item.is_symlink():
             log(f"Пропускаю ссылку: {item}")
@@ -1253,24 +1389,42 @@ class Importer:
         log(f"Импорт: {item}")
         job = Path(tempfile.mkdtemp(prefix="job.", dir=str(self.cfg.dl_dir)))
         name = job.name
-        self.store.write(name, JobState(Status.DOWNLOADING))
-        im = local_mount_id(item)
-        jm = local_mount_id(job)
-        if im is None or jm is None or im != jm:
-            err(f"Отказываюсь перемещать объект между разными mount: {item}")
-            self.store.remove(name)
-            try:
-                job.rmdir()
-            except OSError:
-                pass
-            return 0, 1
+        destination = job / item.name
+
+        # All checks in this block happen before the source is moved.
         try:
-            os.rename(item, job / item.name)
-        except OSError as exc:
-            err(f"Не удалось переместить {item}: {exc}")
-            self.store.set_status(name, Status.FAILED)
+            self.store.write(name, JobState(Status.DOWNLOADING))
+            import_mount = local_mount_id(item)
+            queue_mount = local_mount_id(job)
+            if import_mount is None or queue_mount is None or import_mount != queue_mount:
+                raise OSError(f"разные или неопределённые mount ID ({import_mount!r}, {queue_mount!r})")
+        except (OSError, ValueError, RemoteError) as exc:
+            self._discard_empty_import_job(name, job)
+            err(f"Не удалось подготовить импорт {item}: {exc}. Исходный объект остался на месте: {item}")
             return 0, 1
-        self.store.set_status(name, Status.READY)
+
+        try:
+            os.rename(item, destination)
+        except OSError as exc:
+            # Check both names in case a wrapper completed the move and then raised.
+            if lexists(destination) and not lexists(item):
+                err(f"Перемещение {item} завершилось с исключением, но объект уже находится в очереди: "
+                    f"{destination}. Причина: {exc}. Задание сохранено; после устранения причины "
+                    "повторите запуск — очередь будет восстановлена.")
+                return 1, 1
+            self._discard_empty_import_job(name, job)
+            err(f"Не удалось переместить {item}: {exc}. Исходный объект остался на месте: {item}")
+            return 0, 1
+
+        try:
+            self.store.set_status(name, Status.READY)
+        except (OSError, ValueError, RemoteError) as exc:
+            err(f"Не удалось обновить состояние задания после перемещения. "
+                f"Исходный путь: {item}. Фактический путь: {destination}. "
+                f"Причина: {exc}. Объект не перемещался обратно. Задание сохранено в очереди; "
+                "после устранения причины повторите запуск — оно будет восстановлено.")
+            return 1, 1
+
         if not self.sync_job(job):
             log(f"Задание сохранено локально: {job}")
             return 1, 1
@@ -1294,7 +1448,16 @@ class Importer:
                 count += item_count
                 errors += item_errors
             except (OSError, ValueError, RemoteError) as exc:
-                err(f"Не удалось подготовить объект {item}: {exc}. Исходные данные оставлены на месте.")
+                moved_path = self._find_queued_item_path(item)
+                if moved_path is not None and not lexists(item):
+                    err(f"Не удалось обработать {item}: {exc}. Объект уже перемещён в очередь: "
+                        f"{moved_path}. После устранения причины повторите запуск.")
+                elif lexists(item):
+                    err(f"Не удалось подготовить объект {item}: {exc}. "
+                        f"Исходный объект остался на месте: {item}.")
+                else:
+                    err(f"Не удалось обработать объект {item}: {exc}. Исходный путь отсутствует; "
+                        f"проверьте очередь {self.cfg.dl_dir}.")
                 errors += 1
         log(f"Импортировано заданий: {count}, ошибок: {errors}")
         return errors == 0
