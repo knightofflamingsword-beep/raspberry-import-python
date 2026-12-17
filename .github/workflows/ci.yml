@@ -27,5 +27,5 @@ jobs:
         run: python -m compileall -q raspberry_import.py tests
       - name: Run test suite
         run: python -m pytest -q
-      - name: Check executable entry point
-        run: test -x raspberry-import
+      - name: Check CLI entry point
+        run: python raspberry_import.py --help
