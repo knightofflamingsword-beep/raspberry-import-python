@@ -110,8 +110,23 @@ IMPORT_SRC_DIR="$HOME/Downloads/to-pi" raspberry-import --status
 
 ## Тесты
 
+Для запуска тестов установите pytest системным пакетным менеджером.
+
+Arch Linux:
+
 ```bash
-python3 -m pip install -e '.[test]'
+sudo pacman -S python-pytest
+```
+
+Debian / Ubuntu:
+
+```bash
+sudo apt install python3-pytest
+```
+
+Затем из каталога проекта выполните:
+
+```bash
 python3 -m pytest -q
 ```
 
