@@ -46,19 +46,13 @@ export KEEP_LOCAL=1
 
 ### 3. Запустите импорт
 
-При активированном виртуальном окружении:
-
-```bash
-raspberry-import
-```
-
-Или без активации окружения, из каталога клонированного проекта:
+Из каталога клонированного проекта запустите основной Python-файл:
 
 ```bash
 IMPORT_SRC_DIR="$HOME/Downloads/to-pi" \
 REMOTE="pi@192.168.1.50" \
 KEEP_LOCAL=1 \
-./raspberry-import
+python3 raspberry_import.py
 ```
 
 Утилита сама обнаружит подходящий подключённый том, выберет его по UUID и доступному месту, передаст данные через SSH и rsync, проверит SHA-256 и опубликует файлы в каталоге `downloads` на выбранном томе. Отдельный каталог на каждом томе задаётся параметром `REMOTE_DOWNLOAD_DIR`.
@@ -70,10 +64,10 @@ KEEP_LOCAL=1 \
 Показать локальную очередь можно без подключения к Raspberry Pi:
 
 ```bash
-IMPORT_SRC_DIR="$HOME/Downloads/to-pi" raspberry-import --status
+IMPORT_SRC_DIR="$HOME/Downloads/to-pi" python3 raspberry_import.py --status
 ```
 
-При запуске непосредственно из клона используйте `./raspberry-import --status` с тем же `IMPORT_SRC_DIR`.
+При запуске непосредственно из клона используйте `python3 raspberry_import.py --status` с тем же `IMPORT_SRC_DIR`.
 
 ### Что происходит с локальными файлами
 
