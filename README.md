@@ -18,69 +18,6 @@ Python-версия утилиты для безопасного перенос�
 
 Raspberry Pi: Bash, rsync, util-linux (findmnt, mountpoint, flock), GNU coreutils (base64, df, du, mv, realpath, sha256sum, sync), а также find, awk, sort и xargs с GNU-расширениями. Python на Raspberry Pi не нужен.
 
-## Установка
-
-### 1. Установите зависимости на локальном компьютере
-
-Для Arch Linux:
-
-```bash
-sudo pacman -S --needed python python-pip openssh rsync util-linux
-```
-
-Для Debian / Ubuntu:
-
-```bash
-sudo apt update
-sudo apt install python3 python3-venv python3-pip openssh-client rsync util-linux
-```
-
-### 2. Скачайте проект и установите его
-
-```bash
-git clone https://github.com/knightofflamingsword-beep/raspberry-import-python.git
-cd raspberry-import-python
-
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install .
-```
-
-После установки команда `raspberry-import` будет доступна, пока активировано виртуальное окружение. Запускать утилиту можно и без установки пакета — непосредственно из клона репозитория командой `./raspberry-import`.
-
-### 3. Подготовьте Raspberry Pi
-
-На Raspberry Pi OS / Debian установите необходимые системные утилиты:
-
-```bash
-sudo apt update
-sudo apt install rsync util-linux coreutils findutils gawk
-```
-
-На Pi должен работать SSH-сервер. Пользователь, под которым выполняется SSH-подключение, должен иметь права на запись в корень подключаемых томов под `REMOTE_BASE` (по умолчанию `/mnt`) и на создание каталога `downloads` на этих томах.
-
-### 4. Настройте SSH без запроса пароля
-
-На локальном компьютере создайте ключ, если у вас его ещё нет:
-
-```bash
-ssh-keygen -t ed25519
-```
-
-Скопируйте открытый ключ на Raspberry Pi:
-
-```bash
-ssh-copy-id pi@192.168.1.50
-```
-
-Проверьте подключение в неинтерактивном режиме:
-
-```bash
-ssh -o BatchMode=yes pi@192.168.1.50 'command -v bash rsync findmnt mountpoint flock base64 df du mv realpath sha256sum sync find awk sort xargs'
-```
-
-Замените `pi@192.168.1.50` на пользователя и адрес своей Raspberry Pi. Проверка должна завершиться без запроса пароля и без сообщения об отсутствующей команде.
-
 ## Запуск
 
 ### 1. Подготовьте каталог с файлами
