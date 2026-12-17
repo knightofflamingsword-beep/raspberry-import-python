@@ -557,3 +557,401 @@ def test_help_does_not_read_environment_or_connect(monkeypatch, capsys):
         ri.main(["--help"])
     assert exc.value.code == 0
     assert "--status" in capsys.readouterr().out
+
+
+# Regressions from the December 2026 review.
+
+def test_top_level_fifo_and_socket_are_rejected_without_blocking_other_items(tmp_path, monkeypatch):
+    import socket
+    import stat
+
+    src, base, cfg, _remote, importer = make_importer(
+        tmp_path, monkeypatch, keep_local=True, volumes=1
+    )
+    good = src / "good.bin"
+    good.write_bytes(b"good payload")
+    fifo = src / "named-pipe"
+    os.mkfifo(fifo)
+    sock_path = src / "unix-socket"
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.bind(str(sock_path))
+    finally:
+        sock.close()
+
+    assert not importer.import_local()
+    assert stat.S_ISFIFO(os.lstat(fifo).st_mode)
+    assert stat.S_ISSOCK(os.lstat(sock_path).st_mode)
+    queued = importer.store.jobs()
+    assert len(queued) == 1
+    assert (cfg.dl_dir / queued[0] / "good.bin").read_bytes() == b"good payload"
+    assert (base / "disk-a" / cfg.remote_download_dir / "good.bin").read_bytes() == b"good payload"
+
+
+def test_pending_reservations_cover_unknown_status_version_and_missing_state(tmp_path, monkeypatch):
+    _src, _base, _cfg, _remote, importer = make_importer(tmp_path, monkeypatch)
+    unknown_status = make_job(importer, "job.unknownstatus", filename="same.bin")
+    importer.store._state_path(unknown_status.name).write_text(
+        f"version=1\nstatus=brand_new_state\ntarget=uuid:{UUID_A}\n"
+    )
+    unknown_version = make_job(importer, "job.unknownversion", filename="other.bin")
+    importer.store._state_path(unknown_version.name).write_text(
+        f"version=999\nstatus=ready\ntarget=uuid:{UUID_B}\n"
+    )
+    missing_state = make_job(importer, "job.missingstate", filename="missing.bin")
+    importer.store._state_path(missing_state.name).unlink()
+    make_job(importer, "job.completed", filename="done.bin", status=ri.Status.COMPLETED)
+
+    reservations = set(importer.pending_reservations("job.exclude"))
+    assert (UUID_A, "same.bin") in reservations
+    assert (UUID_B, "other.bin") in reservations
+    assert ("*", "missing.bin") in reservations
+    assert all(name != "done.bin" for _uuid, name in reservations)
+
+
+def test_non_utf8_filename_survives_import_and_status(tmp_path, monkeypatch):
+    raw_name = b"payload-\xff.bin"
+    name = os.fsdecode(raw_name)
+    src, base, cfg, _remote, importer = make_importer(
+        tmp_path, monkeypatch, keep_local=True, volumes=1
+    )
+    (src / name).write_bytes(b"non-utf8 filename payload")
+
+    assert importer.import_local()
+    destination = base / "disk-a" / cfg.remote_download_dir / name
+    assert destination.read_bytes() == b"non-utf8 filename payload"
+    assert os.fsencode(destination.name) == raw_name
+
+    monkeypatch.setenv("IMPORT_SRC_DIR", str(src))
+    assert ri.main(["--status"]) == 0
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0,
+                    reason="permission traversal test must run as an unprivileged user")
+def test_unreadable_subdirectory_is_an_import_error_and_source_stays_put(tmp_path, monkeypatch):
+    original_recently_modified = ri.recently_modified
+    src, _base, _cfg, _remote, importer = make_importer(tmp_path, monkeypatch)
+    item = src / "protected-tree"
+    denied = item / "no-access"
+    denied.mkdir(parents=True)
+    (denied / "secret.bin").write_bytes(b"keep")
+    denied.chmod(0)
+
+    try:
+        assert not importer.import_local()
+        real_now = __import__("time").time()
+        monkeypatch.setattr(ri.time, "time", lambda: real_now + 3600)
+        for checker in (
+            ri.check_specials, ri.check_tree_mounts, ri.apparent_size,
+            ri.local_manifest, ri.has_undone_inside, original_recently_modified, ri.empty_tree,
+        ):
+            try:
+                checker(item)
+            except PermissionError:
+                continue
+            pytest.fail(f"{checker.__name__} silently ignored an inaccessible directory")
+    finally:
+        denied.chmod(0o700)
+
+    assert item.is_dir()
+    assert (denied / "secret.bin").read_bytes() == b"keep"
+    assert not importer.store.jobs()
+
+
+def test_resume_queue_continues_after_one_job_raises_oserror(tmp_path, monkeypatch):
+    _src, base, cfg, remote, importer = make_importer(
+        tmp_path, monkeypatch, keep_local=True, volumes=2
+    )
+    first = make_job(importer, "job.firstfail", filename="first.bin", data=b"first")
+    second = make_job(importer, "job.secondok", filename="second.bin", data=b"second")
+    real_prepare = remote.prepare_remote
+
+    def fail_first(mount, stage, dest, uuid):
+        if stage.endswith("job.firstfail"):
+            raise OSError("simulated staging I/O failure")
+        return real_prepare(mount, stage, dest, uuid)
+
+    monkeypatch.setattr(remote, "prepare_remote", fail_first)
+    assert not importer.resume_pending()
+    assert (first / "first.bin").read_bytes() == b"first"
+    assert second.is_dir()
+    assert any((base / disk / cfg.remote_download_dir / "second.bin").exists()
+               for disk in ("disk-a", "disk-b"))
+
+
+def test_import_local_continues_after_one_object_preparation_error(tmp_path, monkeypatch):
+    src, base, cfg, _remote, importer = make_importer(
+        tmp_path, monkeypatch, keep_local=True, volumes=1
+    )
+    bad = src / "a-bad.bin"
+    good = src / "z-good.bin"
+    bad.write_bytes(b"keep bad")
+    good.write_bytes(b"import good")
+    original_check = ri.check_specials
+
+    def fail_bad(path):
+        if Path(path) == bad:
+            raise OSError("simulated local metadata failure")
+        return original_check(path)
+
+    monkeypatch.setattr(ri, "check_specials", fail_bad)
+    assert not importer.import_local()
+    assert bad.read_bytes() == b"keep bad"
+    assert not good.exists()
+    assert (base / "disk-a" / cfg.remote_download_dir / "z-good.bin").read_bytes() == b"import good"
+
+
+def test_sync_job_prints_remote_operation_return_code_and_stderr(monkeypatch, tmp_path, capsys):
+    _src, _base, cfg, _sim_remote, importer = make_importer(tmp_path, monkeypatch, keep_local=True)
+    job = make_job(importer, "job.remotefail", target=f"uuid:{UUID_A}")
+    remote = ri.SshRemote(cfg)
+
+    def fake_ssh(_args, script):
+        if script == ri.S_FIND_MOUNT:
+            return subprocess.CompletedProcess(["ssh"], 0, b"disk-a\n", b"")
+        if script == ri._norm(ri.S_CHECK_MOUNT):
+            return subprocess.CompletedProcess(["ssh"], 0, b"", b"")
+        if script == ri.S_PREPARE:
+            return subprocess.CompletedProcess(["ssh"], 19, b"", b"mkdir: permission denied")
+        raise AssertionError("unexpected remote script")
+
+    monkeypatch.setattr(remote, "_ssh", fake_ssh)
+    importer.remote = remote
+    assert not importer.sync_job(job)
+    output = capsys.readouterr().err
+    assert "S_PREPARE" in output
+    assert "19" in output
+    assert "mkdir: permission denied" in output
+
+
+@pytest.mark.parametrize("signum, expected", [
+    (__import__("signal").SIGINT, 130),
+    (__import__("signal").SIGTERM, 143),
+])
+def test_signal_handler_cleans_registered_temp_files_without_traceback(tmp_path, capsys, signum, expected):
+    temporary = tmp_path / ".state.interrupted"
+    temporary.write_text("partial state")
+    ri._TEMPORARY_FILES.clear()
+    ri.register_temporary_file(str(temporary))
+
+    with pytest.raises(SystemExit) as exc:
+        ri._handle_signal(signum, None)
+
+    assert exc.value.code == expected
+    assert not temporary.exists()
+    assert capsys.readouterr().err.strip() == "Прервано."
+
+
+def _remote_script_bin(tmp_path: Path) -> Path:
+    bin_dir = tmp_path / "remote-bin"
+    bin_dir.mkdir(exist_ok=True)
+    scripts = {
+        "mountpoint": """#!/bin/sh
+[ "$1" = "-q" ] && [ -d "$2" ]
+""",
+        "findmnt": """#!/bin/sh
+target=""
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = "--target" ]; then
+        shift
+        target="$1"
+    fi
+    shift
+done
+[ "$target" = "." ] && target="$(pwd)"
+if [ "$target" = "/" ]; then
+    echo "ROOT-UUID-000"
+    exit 0
+fi
+current="$target"
+while [ "$current" != "/" ]; do
+    if [ -f "$current/.uuid" ]; then
+        cat "$current/.uuid"
+        exit 0
+    fi
+    current="$(dirname "$current")"
+done
+echo "ROOT-UUID-000"
+""",
+        "df": """#!/bin/sh
+printf 'Size Used Available\\n10000000 100000 9000000\\n'
+""",
+        "sync": """#!/bin/sh
+exit 0
+""",
+    }
+    for name, body in scripts.items():
+        tool = bin_dir / name
+        tool.write_text(body)
+        tool.chmod(0o755)
+    return bin_dir
+
+
+def _run_remote_bash(tmp_path: Path, script: str, args: list[str]):
+    bin_dir = _remote_script_bin(tmp_path)
+    env = os.environ.copy()
+    env["PATH"] = str(bin_dir) + os.pathsep + env["PATH"]
+    return subprocess.run(
+        ["bash", "-s", "--", *map(str, args)],
+        input=script.encode(), capture_output=True, env=env,
+    )
+
+
+def _remote_volume(tmp_path: Path, name="disk-a") -> Path:
+    volume = tmp_path / "mnt" / name
+    volume.mkdir(parents=True)
+    (volume / ".uuid").write_text(UUID_A)
+    return volume
+
+
+def test_s_pick_runs_against_mocked_findmnt_mountpoint_and_df(tmp_path):
+    base = tmp_path / "mnt"
+    base.mkdir()
+    _remote_volume(tmp_path)
+    result = _run_remote_bash(
+        tmp_path, ri._norm(ri.S_PICK),
+        [str(base), "downloads", "100", "100", ri.encode_names(["one.bin"]), ""],
+    )
+    assert result.returncode == 0, result.stderr.decode(errors="replace")
+    assert result.stdout.decode().splitlines() == ["OK", "disk-a"]
+
+
+def test_s_prepare_runs_and_reports_path_escape(tmp_path):
+    volume = _remote_volume(tmp_path)
+    stage = volume / ".dl-import" / "staging" / "job.prepare"
+    dest = volume / "downloads"
+    result = _run_remote_bash(
+        tmp_path, ri.S_PREPARE, [str(volume), str(stage), str(dest), UUID_A]
+    )
+    assert result.returncode == 0, result.stderr.decode(errors="replace")
+    assert stage.is_dir() and dest.is_dir()
+
+    outside = tmp_path / "outside-stage"
+    outside.mkdir()
+    escaped_stage = outside / "must-not-be-created"
+    escaped = _run_remote_bash(
+        tmp_path, ri.S_PREPARE,
+        [str(volume), str(escaped_stage), str(dest), UUID_A],
+    )
+    assert escaped.returncode != 0
+    assert b"escapes volume" in escaped.stderr
+    assert not escaped_stage.exists()
+
+
+def test_s_verify_runs_and_reports_missing_or_special_objects(tmp_path):
+    volume = _remote_volume(tmp_path)
+    directory = volume / ".dl-import" / "staging" / "job.verify"
+    directory.mkdir(parents=True)
+    (directory / "payload.bin").write_bytes(b"verified payload")
+    local = tmp_path / "local-job"
+    local.mkdir()
+    (local / "payload.bin").write_bytes(b"verified payload")
+
+    ok = _run_remote_bash(
+        tmp_path, ri.S_VERIFY,
+        [str(volume), str(directory), UUID_A, ri.encode_names(["payload.bin"])],
+    )
+    assert ok.returncode == 0, ok.stderr.decode(errors="replace")
+    assert ok.stdout == ri.local_manifest(local)
+
+    missing = _run_remote_bash(
+        tmp_path, ri.S_VERIFY,
+        [str(volume), str(directory), UUID_A, ri.encode_names(["missing.bin"])],
+    )
+    assert missing.returncode != 0
+    assert b"missing object" in missing.stderr
+
+    (directory / "link").symlink_to(directory / "payload.bin")
+    special = _run_remote_bash(
+        tmp_path, ri.S_VERIFY,
+        [str(volume), str(directory), UUID_A, ri.encode_names(["link"])],
+    )
+    assert special.returncode != 0
+    assert b"special file or symlink" in special.stderr
+
+
+def test_s_cleanup_runs_and_refuses_paths_outside_volume(tmp_path):
+    volume = _remote_volume(tmp_path)
+    stage = volume / ".dl-import" / "staging" / "job.cleanup"
+    stage.mkdir(parents=True)
+    (stage / "partial.bin").write_bytes(b"partial")
+    result = _run_remote_bash(tmp_path, ri.S_CLEANUP, [str(volume), str(stage), UUID_A])
+    assert result.returncode == 0, result.stderr.decode(errors="replace")
+    assert not stage.exists()
+
+    outside = tmp_path / "outside-cleanup"
+    outside.mkdir()
+    (outside / "important.bin").write_bytes(b"keep")
+    escaped = _run_remote_bash(tmp_path, ri.S_CLEANUP, [str(volume), str(outside), UUID_A])
+    assert escaped.returncode != 0
+    assert b"escapes volume" in escaped.stderr
+    assert (outside / "important.bin").read_bytes() == b"keep"
+
+
+def test_rsync_path_wrapper_executes_and_checks_mount_uuid(tmp_path):
+    volume = _remote_volume(tmp_path)
+    bin_dir = _remote_script_bin(tmp_path)
+    call_log = tmp_path / "rsync-args"
+    (bin_dir / "flock").write_text(
+        '#!/bin/sh\n[ "$1" = "-n" ] || exit 2\nshift 2\nexec "$@"\n'
+    )
+    (bin_dir / "rsync").write_text(
+        '#!/bin/sh\nprintf "%s\\n" "$@" > "$RSYNC_LOG"\n'
+    )
+    (bin_dir / "flock").chmod(0o755)
+    (bin_dir / "rsync").chmod(0o755)
+    env = os.environ.copy()
+    env["PATH"] = str(bin_dir) + os.pathsep + env["PATH"]
+    env["RSYNC_LOG"] = str(call_log)
+
+    wrapper = ri.rsync_remote_wrapper(str(volume), UUID_A)
+    success = subprocess.run(
+        ["bash", "-c", wrapper + ' "$@"', "rsync-wrapper", "--server", "--sender"],
+        cwd=volume, env=env, capture_output=True,
+    )
+    assert success.returncode == 0, success.stderr.decode(errors="replace")
+    assert call_log.read_text().splitlines() == ["--server", "--sender"]
+
+    call_log.unlink()
+    wrong_uuid = ri.rsync_remote_wrapper(str(volume), UUID_B)
+    rejected = subprocess.run(
+        ["bash", "-c", wrong_uuid + ' "$@"', "rsync-wrapper", "--server"],
+        cwd=volume, env=env, capture_output=True,
+    )
+    assert rejected.returncode != 0
+    assert not call_log.exists()
+
+
+def test_log_and_err_escape_surrogate_names_on_strict_utf8_streams(monkeypatch):
+    import io
+
+    stdout_bytes = io.BytesIO()
+    stderr_bytes = io.BytesIO()
+    stdout = io.TextIOWrapper(stdout_bytes, encoding="utf-8", errors="strict", write_through=True)
+    stderr = io.TextIOWrapper(stderr_bytes, encoding="utf-8", errors="strict", write_through=True)
+    monkeypatch.setattr(ri.sys, "stdout", stdout)
+    monkeypatch.setattr(ri.sys, "stderr", stderr)
+
+    name = os.fsdecode(b"bad-\xff-name")
+    ri.log(f"Объект: {name}")
+    ri.err(f"Ошибка: {name}")
+    stdout.flush()
+    stderr.flush()
+
+    assert b"bad-\\udcff-name" in stdout_bytes.getvalue()
+    assert b"bad-\\udcff-name" in stderr_bytes.getvalue()
+
+
+def test_remote_publish_reports_path_escape_without_touching_outside_data(tmp_path):
+    mount, _stage, dest = prepare_publish_tree(tmp_path)
+    outside = tmp_path / "outside-publish"
+    outside.mkdir()
+    outside_payload = outside / "precious.bin"
+    outside_payload.write_bytes(b"keep outside")
+
+    result = run_publish_snippet(tmp_path, mount, outside, dest, ["precious.bin"])
+    assert result.returncode != 0
+    assert b"publish path escapes volume" in result.stderr
+    assert outside_payload.read_bytes() == b"keep outside"
+    assert not (dest / "precious.bin").exists()
+

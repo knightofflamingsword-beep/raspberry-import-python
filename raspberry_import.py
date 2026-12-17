@@ -10,6 +10,8 @@ import hashlib
 import os
 import re
 import shutil
+import shlex
+import signal
 import stat
 import subprocess
 import sys
@@ -31,11 +33,56 @@ SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
             "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4"]
 
 
+def configure_stdio() -> None:
+    """Make arbitrary filesystem names printable without changing their bytes."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            try:
+                reconfigure(errors="backslashreplace")
+            except (OSError, ValueError):
+                pass
+
+
+_TEMPORARY_FILES: set[str] = set()
+
+
+def register_temporary_file(path: str) -> None:
+    _TEMPORARY_FILES.add(path)
+
+
+def unregister_temporary_file(path: str) -> None:
+    _TEMPORARY_FILES.discard(path)
+
+
+def cleanup_temporary_files() -> None:
+    for path in tuple(_TEMPORARY_FILES):
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
+        finally:
+            _TEMPORARY_FILES.discard(path)
+
+
+def _raise_walk_error(error: OSError) -> None:
+    raise error
+
+
+def walk_tree(root: Path):
+    """Walk a tree but never silently ignore an inaccessible directory."""
+    return os.walk(root, followlinks=False, onerror=_raise_walk_error)
+
+
 def log(msg: str) -> None:
+    configure_stdio()
     print(msg, flush=True)
 
 
 def err(msg: str) -> None:
+    configure_stdio()
     print(msg, file=sys.stderr, flush=True)
 
 
@@ -169,6 +216,43 @@ class StateStore:
             return JobState(st, tgt or None, False, True)
         return None
 
+    def reservation_info(self, name: str) -> tuple[bool, Optional[str]]:
+        """Return (completed, UUID); malformed or unreadable state reserves all disks."""
+        if not JOB_NAME.fullmatch(name):
+            return False, None
+
+        fields: dict[str, str] = {}
+        state_path = self._state_path(name)
+        if state_path.is_symlink():
+            return False, None
+        if state_path.is_file():
+            try:
+                for line in state_path.read_text(encoding="utf-8").splitlines():
+                    if "=" in line:
+                        key, value = line.split("=", 1)
+                        fields[key] = value
+            except (OSError, UnicodeError):
+                return False, None
+        else:
+            status_path = self.dir / f"{name}.status"
+            target_path = self.dir / f"{name}.target"
+            if status_path.is_symlink() or target_path.is_symlink():
+                return False, None
+            try:
+                if status_path.is_file():
+                    fields["status"] = status_path.read_text(encoding="utf-8").strip()
+                if target_path.is_file():
+                    fields["target"] = target_path.read_text(encoding="utf-8").strip()
+            except (OSError, UnicodeError):
+                return False, None
+
+        if fields.get("status") == Status.COMPLETED.value:
+            return True, None
+        target = fields.get("target", "")
+        if target.startswith("uuid:") and valid_uuid(target[5:]):
+            return False, target[5:]
+        return False, None
+
     def write(self, name, state: JobState) -> None:
         if not JOB_NAME.fullmatch(name):
             raise ValueError(f"bad job name: {name}")
@@ -179,16 +263,19 @@ class StateStore:
         body = (f"version=1\nstatus={state.status.value}\ntarget={state.target or ''}\n"
                 f"legacy_retry={1 if state.legacy_retry else 0}\n")
         fd, tmp = tempfile.mkstemp(prefix=".state.", dir=str(self.dir))
+        register_temporary_file(tmp)
         try:
             with os.fdopen(fd, "w") as f:
                 f.write(body)
             os.chmod(tmp, 0o600)
             os.replace(tmp, self._state_path(name))
+            unregister_temporary_file(tmp)
         except BaseException:
             try:
                 os.unlink(tmp)
             except OSError:
                 pass
+            unregister_temporary_file(tmp)
             raise
         for legacy in (self.dir / f"{name}.status", self.dir / f"{name}.target"):
             try:
@@ -260,6 +347,7 @@ class RemoteError(Exception):
 class PickResult:
     kind: str            # ok | name_reserved | no_capacity | error
     disk: Optional[str] = None
+    detail: str = ""
 
 
 @dataclass
@@ -291,8 +379,14 @@ def local_mount_id(path):
 
 
 def check_specials(root):
-    root_dev = os.lstat(root).st_dev
-    for dp, dns, fns in os.walk(root, followlinks=False):
+    root_stat = os.lstat(root)
+    if stat.S_ISREG(root_stat.st_mode):
+        return None
+    if not stat.S_ISDIR(root_stat.st_mode):
+        return os.fsdecode(root)
+
+    root_dev = root_stat.st_dev
+    for dp, dns, fns in walk_tree(root):
         d = Path(dp)
         if os.lstat(d).st_dev != root_dev:
             dns[:] = []
@@ -309,7 +403,7 @@ def check_tree_mounts(root):
     if rid is None:
         return f"cannot determine mount ID of {root}"
     root_dev = os.lstat(root).st_dev
-    for dp, dns, _ in os.walk(root, followlinks=False):
+    for dp, dns, _ in walk_tree(root):
         d = Path(dp)
         if os.lstat(d).st_dev != root_dev:
             dns[:] = []
@@ -328,7 +422,7 @@ def check_local_files(job):
 def apparent_size(job):
     root_dev = os.lstat(job).st_dev
     total = os.lstat(job).st_size
-    for dp, dns, fns in os.walk(job, followlinks=False):
+    for dp, dns, fns in walk_tree(job):
         d = Path(dp)
         if os.lstat(d).st_dev != root_dev:
             dns[:] = []
@@ -342,7 +436,7 @@ def local_manifest(job):
     # Byte-identical to: find . -xdev -type f -print0 | xargs -0 -r sha256sum -z | LC_ALL=C sort -z
     root_dev = os.lstat(job).st_dev
     records = []
-    for dp, dns, fns in os.walk(job, followlinks=False):
+    for dp, dns, fns in walk_tree(job):
         d = Path(dp)
         if os.lstat(d).st_dev != root_dev:
             dns[:] = []
@@ -366,8 +460,11 @@ def is_undone(name):
 
 
 def has_undone_inside(item):
-    root_dev = os.lstat(item).st_dev
-    for dp, dns, fns in os.walk(item, followlinks=False):
+    root_stat = os.lstat(item)
+    if not stat.S_ISDIR(root_stat.st_mode):
+        return False
+    root_dev = root_stat.st_dev
+    for dp, dns, fns in walk_tree(item):
         d = Path(dp)
         if os.lstat(d).st_dev != root_dev:
             dns[:] = []
@@ -379,10 +476,13 @@ def has_undone_inside(item):
 
 def recently_modified(item, seconds=30.0):
     cutoff = time.time() - seconds
-    root_dev = os.lstat(item).st_dev
-    if os.lstat(item).st_mtime > cutoff:
+    item_stat = os.lstat(item)
+    if item_stat.st_mtime > cutoff:
         return True
-    for dp, dns, fns in os.walk(item, followlinks=False):
+    if not stat.S_ISDIR(item_stat.st_mode):
+        return False
+    root_dev = item_stat.st_dev
+    for dp, dns, fns in walk_tree(item):
         d = Path(dp)
         if os.lstat(d).st_dev != root_dev:
             dns[:] = []
@@ -395,7 +495,7 @@ def recently_modified(item, seconds=30.0):
 
 def empty_tree(item):
     root_dev = os.lstat(item).st_dev
-    for dp, dns, fns in os.walk(item, followlinks=False):
+    for dp, dns, fns in walk_tree(item):
         d = Path(dp)
         if os.lstat(d).st_dev != root_dev:
             dns[:] = []
@@ -527,67 +627,83 @@ S_CHECK_MOUNT = r"""
 set -euo pipefail
 mount="$1"; expected="$2"; reserve="$3"
 __NORM__
-reserve=$(normalize_uint "$reserve") || exit 1
-mountpoint -q "$mount"
+reserve=$(normalize_uint "$reserve") || { echo "invalid reserve byte count" >&2; exit 1; }
+mountpoint -q "$mount" || { echo "not a mounted volume: $mount" >&2; exit 1; }
 actual=$(findmnt -n -o UUID --target "$mount" | awk 'NF {print $1; exit}')
-[[ "$actual" == "$expected" ]]
-avail=$(df -B1 --output=avail "$mount" | awk 'NR==2 {print $1}')
-avail=$(normalize_uint "$avail") || exit 1
-(( 10#$avail >= 10#$reserve ))
+[[ "$actual" == "$expected" ]] || { echo "foreign volume: expected UUID $expected, found $actual at $mount" >&2; exit 1; }
+avail=$(df -B1 --output=avail "$mount" | awk 'NR==2 {print $1}') || {
+  echo "cannot read free space for volume $mount" >&2; exit 1;
+}
+avail=$(normalize_uint "$avail") || { echo "invalid free-space value for volume $mount" >&2; exit 1; }
+(( 10#$avail >= 10#$reserve )) || {
+  echo "volume $mount has insufficient reserve: $avail available, $reserve required" >&2; exit 1;
+}
 """
 
 S_CHECK_CAP = r"""
 set -euo pipefail
 mount="$1"; expected="$2"; required="$3"; reserve="$4"
 __NORM__
-required=$(normalize_uint "$required") || exit 1
-reserve=$(normalize_uint "$reserve") || exit 1
-mountpoint -q "$mount"
+required=$(normalize_uint "$required") || { echo "invalid required byte count" >&2; exit 1; }
+reserve=$(normalize_uint "$reserve") || { echo "invalid reserve byte count" >&2; exit 1; }
+mountpoint -q "$mount" || { echo "not a mounted volume: $mount" >&2; exit 1; }
 actual=$(findmnt -n -o UUID --target "$mount" | awk 'NF {print $1; exit}')
-[[ "$actual" == "$expected" ]]
-avail=$(df -B1 --output=avail "$mount" | awk 'NR==2 {print $1}')
-avail=$(normalize_uint "$avail") || exit 1
-(( 10#$avail >= 10#$required && 10#$reserve <= 10#$avail - 10#$required ))
+[[ "$actual" == "$expected" ]] || { echo "foreign volume: expected UUID $expected, found $actual at $mount" >&2; exit 1; }
+avail=$(df -B1 --output=avail "$mount" | awk 'NR==2 {print $1}') || {
+  echo "cannot read free space for volume $mount" >&2; exit 1;
+}
+avail=$(normalize_uint "$avail") || { echo "invalid free-space value for volume $mount" >&2; exit 1; }
+(( 10#$avail >= 10#$required && 10#$reserve <= 10#$avail - 10#$required )) || {
+  echo "insufficient space on volume $mount: $avail available, $required required, $reserve reserve" >&2; exit 1;
+}
 """
 
 S_PREPARE = r"""
 set -euo pipefail
 mount="$1"; stage="$2"; dest="$3"; expected="$4"
-mountpoint -q "$mount"
+mountpoint -q "$mount" || { echo "not a mounted volume: $mount" >&2; exit 1; }
 actual=$(findmnt -n -o UUID --target "$mount" | awk 'NF {print $1; exit}')
-[[ "$actual" == "$expected" ]]
+[[ "$actual" == "$expected" ]] || { echo "foreign volume: expected UUID $expected, found $actual at $mount" >&2; exit 1; }
 real_mount=$(realpath -e -- "$mount")
 meta="$mount/.dl-import"; staging="$meta/staging"; lock="$meta/lock"
-[[ ! -L "$meta" && ! -L "$staging" && ! -L "$lock" && ! -L "$dest" ]] || exit 1
-mkdir -p -- "$staging" "$dest"
-[[ -f "$lock" || ! -e "$lock" ]] || exit 1
+[[ ! -L "$meta" && ! -L "$staging" && ! -L "$lock" && ! -L "$dest" ]] || {
+  echo "symlink in staging or destination path on $mount" >&2; exit 1;
+}
+mkdir -p -- "$staging" || { echo "cannot create staging directory on $mount" >&2; exit 1; }
+[[ -f "$lock" || ! -e "$lock" ]] || { echo "invalid lock path: $lock" >&2; exit 1; }
 : >> "$lock"
-for path in "$dest" "$staging"; do
-  rp=$(realpath -e -- "$path")
-  case "$rp/" in "$real_mount/"*) ;; *) exit 1 ;; esac
-  pu=$(findmnt -n -o UUID --target "$path" | awk 'NF {print $1; exit}')
-  [[ "$pu" == "$expected" ]] || exit 1
+# Validate existing parents before mkdir so a malformed path never creates
+# directories outside the selected filesystem.
+for path in "$dest" "$stage"; do
+  parent="${path%/*}"
+  rp=$(realpath -e -- "$parent") || { echo "parent directory does not exist: $parent" >&2; exit 1; }
+  case "$rp/" in "$real_mount/"*) ;; *) echo "path escapes volume: $path (parent $rp)" >&2; exit 1 ;; esac
+  pu=$(findmnt -n -o UUID --target "$parent" | awk 'NF {print $1; exit}')
+  [[ "$pu" == "$expected" ]] || { echo "path parent is on a foreign volume: $parent (UUID $pu)" >&2; exit 1; }
 done
-[[ ! -L "$stage" ]] || exit 1
-mkdir -p -- "$stage"
-rs=$(realpath -e -- "$stage")
-case "$rs/" in "$real_mount/"*) ;; *) exit 1 ;; esac
-su=$(findmnt -n -o UUID --target "$stage" | awk 'NF {print $1; exit}')
-[[ "$su" == "$expected" ]] || exit 1
+[[ ! -L "$dest" ]] || { echo "destination path is a symlink: $dest" >&2; exit 1; }
+[[ ! -L "$stage" ]] || { echo "staging path is a symlink: $stage" >&2; exit 1; }
+mkdir -p -- "$dest" "$stage" || { echo "cannot create destination or staging path" >&2; exit 1; }
+for path in "$dest" "$staging" "$stage"; do
+  rp=$(realpath -e -- "$path")
+  case "$rp/" in "$real_mount/"*) ;; *) echo "path escapes volume: $path -> $rp" >&2; exit 1 ;; esac
+  pu=$(findmnt -n -o UUID --target "$path" | awk 'NF {print $1; exit}')
+  [[ "$pu" == "$expected" ]] || { echo "path is on a foreign volume: $path (UUID $pu)" >&2; exit 1; }
+done
 """
 
 S_VERIFY = r"""
 set -euo pipefail
 mount="$1"; dir="$2"; expected="$3"; encoded_names="$4"
 mapfile -d '' -t names < <(printf '%s' "$encoded_names" | base64 --decode)
-mountpoint -q "$mount"
+mountpoint -q "$mount" || { echo "not a mounted volume: $mount" >&2; exit 1; }
 actual=$(findmnt -n -o UUID --target "$mount" | awk 'NF {print $1; exit}')
-[[ "$actual" == "$expected" ]]
+[[ "$actual" == "$expected" ]] || { echo "foreign volume: expected UUID $expected, found $actual at $mount" >&2; exit 1; }
 real_mount=$(realpath -e -- "$mount"); real_dir=$(realpath -e -- "$dir")
-case "$real_dir/" in "$real_mount/"*) ;; *) exit 1 ;; esac
+case "$real_dir/" in "$real_mount/"*) ;; *) echo "verification path escapes volume: $dir -> $real_dir" >&2; exit 1 ;; esac
 du=$(findmnt -n -o UUID --target "$dir" | awk 'NF {print $1; exit}')
-[[ "$du" == "$expected" ]]
-[[ -d "$dir" && ! -L "$dir" ]]
+[[ "$du" == "$expected" ]] || { echo "verification path is on a foreign volume: $dir (UUID $du)" >&2; exit 1; }
+[[ -d "$dir" && ! -L "$dir" ]] || { echo "verification directory is missing or is a symlink: $dir" >&2; exit 1; }
 cd "$dir"
 paths=()
 for n in "${names[@]}"; do
@@ -597,7 +713,7 @@ for n in "${names[@]}"; do
 done
 (( ${#paths[@]} > 0 ))
 special=$(find "${paths[@]}" -xdev ! -type d ! -type f -print -quit)
-[[ -z "$special" ]] || exit 1
+[[ -z "$special" ]] || { echo "special file or symlink in remote object: $special" >&2; exit 1; }
 sync -f . 2>/dev/null || sync
 find "${paths[@]}" -xdev -type f -print0 | xargs -0 -r sha256sum -z | LC_ALL=C sort -z
 """
@@ -606,27 +722,27 @@ S_PUBLISH = r"""
 set -euo pipefail
 mount="$1"; stage="$2"; dest="$3"; expected="$4"; legacy_retry="$5"; encoded_names="$6"
 mapfile -d '' -t names < <(printf '%s' "$encoded_names" | base64 --decode)
-cd "$mount"
-mountpoint -q "$mount"
+cd "$mount" || { echo "cannot enter selected volume: $mount" >&2; exit 1; }
+mountpoint -q "$mount" || { echo "not a mounted volume: $mount" >&2; exit 1; }
 actual=$(findmnt -n -o UUID --target "$mount" | awk 'NF {print $1; exit}')
-[[ "$actual" == "$expected" ]]
+[[ "$actual" == "$expected" ]] || { echo "foreign volume: expected UUID $expected, found $actual at $mount" >&2; exit 1; }
 real_mount=$(realpath -e -- "$mount")
 for path in "$stage" "$dest"; do
-  rp=$(realpath -e -- "$path")
-  case "$rp/" in "$real_mount/"*) ;; *) exit 1 ;; esac
+  rp=$(realpath -e -- "$path") || { echo "publish path does not exist: $path" >&2; exit 1; }
+  case "$rp/" in "$real_mount/"*) ;; *) echo "publish path escapes volume: $path -> $rp" >&2; exit 1 ;; esac
   pu=$(findmnt -n -o UUID --target "$path" | awk 'NF {print $1; exit}')
-  [[ "$pu" == "$expected" ]] || exit 1
+  [[ "$pu" == "$expected" ]] || { echo "publish path is on a foreign volume: $path (UUID $pu)" >&2; exit 1; }
 done
-[[ ! -L "$stage" && ! -L "$dest" ]]
+[[ ! -L "$stage" && ! -L "$dest" ]] || { echo "publish stage or destination is a symlink" >&2; exit 1; }
 quarantine="$mount/.dl-import/quarantine/${stage##*/}"
 if [[ "$legacy_retry" == 1 ]]; then
-  [[ ! -L "$mount/.dl-import/quarantine" ]] || exit 1
-  mkdir -p -- "$quarantine"
-  [[ ! -L "$quarantine" ]] || exit 1
+  [[ ! -L "$mount/.dl-import/quarantine" ]] || { echo "quarantine path is a symlink" >&2; exit 1; }
+  mkdir -p -- "$quarantine" || { echo "cannot create quarantine path: $quarantine" >&2; exit 1; }
+  [[ ! -L "$quarantine" ]] || { echo "quarantine path is a symlink: $quarantine" >&2; exit 1; }
   rq=$(realpath -e -- "$quarantine")
-  case "$rq/" in "$real_mount/"*) ;; *) exit 1 ;; esac
+  case "$rq/" in "$real_mount/"*) ;; *) echo "quarantine path escapes volume: $quarantine -> $rq" >&2; exit 1 ;; esac
   qu=$(findmnt -n -o UUID --target "$quarantine" | awk 'NF {print $1; exit}')
-  [[ "$qu" == "$expected" ]] || exit 1
+  [[ "$qu" == "$expected" ]] || { echo "quarantine path is on a foreign volume: $quarantine (UUID $qu)" >&2; exit 1; }
 fi
 for n in "${names[@]}"; do
   src="$stage/$n"; dst="$dest/$n"
@@ -659,13 +775,13 @@ sync -f "$dest" 2>/dev/null || sync
 S_CLEANUP = r"""
 set -euo pipefail
 mount="$1"; stage="$2"; expected="$3"
-mountpoint -q "$mount"
+mountpoint -q "$mount" || { echo "not a mounted volume: $mount" >&2; exit 1; }
 actual=$(findmnt -n -o UUID --target "$mount" | awk 'NF {print $1; exit}')
-[[ "$actual" == "$expected" ]]
+[[ "$actual" == "$expected" ]] || { echo "foreign volume: expected UUID $expected, found $actual at $mount" >&2; exit 1; }
 real_mount=$(realpath -e -- "$mount"); rs=$(realpath -e -- "$stage")
-case "$rs/" in "$real_mount/"*) ;; *) exit 1 ;; esac
+case "$rs/" in "$real_mount/"*) ;; *) echo "cleanup path escapes volume: $stage -> $rs" >&2; exit 1 ;; esac
 su=$(findmnt -n -o UUID --target "$stage" | awk 'NF {print $1; exit}')
-[[ "$su" == "$expected" ]]
+[[ "$su" == "$expected" ]] || { echo "cleanup path is on a foreign volume: $stage (UUID $su)" >&2; exit 1; }
 rm -rf -- "$stage"
 """
 
@@ -678,6 +794,24 @@ def _norm(script: str) -> str:
 class SshRemote:
     def __init__(self, cfg: Config):
         self.cfg = cfg
+        self.last_error = ""
+
+    @staticmethod
+    def _describe_failure(operation: str, result: subprocess.CompletedProcess) -> str:
+        stderr = getattr(result, "stderr", b"") or b""
+        if isinstance(stderr, str):
+            detail = stderr.strip()
+        else:
+            detail = stderr.decode(errors="replace").strip()
+        message = f"{operation}: удалённая команда завершилась с кодом {result.returncode}"
+        return f"{message}: {detail}" if detail else message
+
+    def _remember(self, operation: str, result: subprocess.CompletedProcess) -> bool:
+        if result.returncode == 0:
+            self.last_error = ""
+            return True
+        self.last_error = self._describe_failure(operation, result)
+        return False
 
     def _ssh(self, args: list[str], script: str) -> subprocess.CompletedProcess:
         cmd = ["ssh", *SSH_OPTS, self.cfg.remote, "bash", "-s", "--", *args]
@@ -685,8 +819,8 @@ class SshRemote:
 
     def preflight(self) -> None:
         r = subprocess.run(["ssh", "-n", *SSH_OPTS, self.cfg.remote, "true"], capture_output=True)
-        if r.returncode != 0:
-            raise RemoteError(f"no SSH connection to {self.cfg.remote}")
+        if not self._remember("Проверка SSH-соединения", r):
+            raise RemoteError(self.last_error)
         cmds = ("command -v bash >/dev/null && command -v mountpoint >/dev/null && "
                 "command -v df >/dev/null && command -v awk >/dev/null && command -v find >/dev/null && "
                 "command -v xargs >/dev/null && command -v sha256sum >/dev/null && command -v sort >/dev/null && "
@@ -696,27 +830,29 @@ class SshRemote:
         gnu = ("sha256sum -z </dev/null >/dev/null 2>&1 && sort -z </dev/null >/dev/null 2>&1 && "
                "df -B1 --output=size,used,avail / >/dev/null 2>&1 && base64 --decode </dev/null >/dev/null 2>&1 && "
                "xargs -0 -r true </dev/null && find . -maxdepth 0 -printf '' && du -sb . >/dev/null && "
-               "tmp=$(mktemp -d) && : > \"$tmp/from\" && mv -T -n -- \"$tmp/from\" \"$tmp/to\" && test ! -e \"$tmp/from\" && rm -rf -- \"$tmp\"")
-        for snippet, msg in ((cmds, "missing commands on the Pi"), (gnu, "missing GNU extensions on the Pi")):
+               "tmp=$(mktemp -d) && : > \"$tmp/from\" && mv -T -n -- \"$tmp/from\" \"$tmp/to\" && "
+               "test ! -e \"$tmp/from\" && rm -rf -- \"$tmp\"")
+        for snippet, label in ((cmds, "Проверка удалённых команд"),
+                                (gnu, "Проверка GNU-расширений")):
             r = subprocess.run(["ssh", "-n", *SSH_OPTS, self.cfg.remote, snippet], capture_output=True)
-            if r.returncode != 0:
-                raise RemoteError(msg)
+            if not self._remember(label, r):
+                raise RemoteError(self.last_error)
 
     def get_disk_uuid(self, disk: str) -> str:
         if not valid_disk_name(disk):
-            raise RemoteError(f"bad disk name {disk}")
+            raise RemoteError(f"Некорректное имя диска: {disk}")
         r = self._ssh([f"{self.cfg.remote_base}/{disk}"], S_GET_UUID)
-        if r.returncode != 0:
-            raise RemoteError(f"cannot get UUID of {disk}")
-        return r.stdout.decode().strip()
+        if not self._remember(f"Получение UUID диска {disk}", r):
+            raise RemoteError(self.last_error)
+        return r.stdout.decode(errors="replace").strip()
 
     def find_mount_for_uuid(self, uuid: str) -> str:
         if not valid_uuid(uuid):
-            raise RemoteError(f"bad uuid {uuid}")
+            raise RemoteError(f"Некорректный UUID: {uuid}")
         r = self._ssh([self.cfg.remote_base, uuid], S_FIND_MOUNT)
-        if r.returncode != 0:
-            raise RemoteError(f"volume unavailable for uuid {uuid}")
-        return r.stdout.decode().strip()
+        if not self._remember(f"Поиск тома UUID {uuid}", r):
+            raise RemoteError(self.last_error)
+        return r.stdout.decode(errors="replace").strip()
 
     def pick_disk(self, required: int, names: list[str], reservations: list[tuple[str, str]]) -> PickResult:
         enc_names = encode_names(names)
@@ -724,43 +860,51 @@ class SshRemote:
         enc_pending = encode_names(flat) if flat else ""
         r = self._ssh([self.cfg.remote_base, self.cfg.remote_download_dir,
                        str(required), str(self.cfg.reserve_bytes), enc_names, enc_pending], _norm(S_PICK))
-        if r.returncode != 0:
-            return PickResult("error")
-        lines = r.stdout.decode().splitlines()
+        if not self._remember("Выбор удалённого тома (S_PICK)", r):
+            return PickResult("error", detail=self.last_error)
+        lines = r.stdout.decode(errors="replace").splitlines()
         if not lines:
-            return PickResult("error")
+            self.last_error = "S_PICK: удалённая команда не вернула результат"
+            return PickResult("error", detail=self.last_error)
         if lines[0] == "OK" and len(lines) >= 2 and valid_disk_name(lines[1]):
             return PickResult("ok", lines[1])
         if lines[0] == "NAME_RESERVED":
             return PickResult("name_reserved")
         if lines[0] == "NO_CAPACITY":
             return PickResult("no_capacity")
-        return PickResult("error")
+        self.last_error = f"S_PICK: неожиданный ответ: {lines[0]!r}"
+        return PickResult("error", detail=self.last_error)
 
     def check_mount_uuid(self, disk: str, uuid: str) -> bool:
         r = self._ssh([f"{self.cfg.remote_base}/{disk}", uuid, str(self.cfg.reserve_bytes)],
                       _norm(S_CHECK_MOUNT))
-        return r.returncode == 0
+        return self._remember(f"Проверка UUID и резерва тома {disk} (S_CHECK_MOUNT)", r)
 
     def check_disk_capacity(self, disk: str, uuid: str, required: int) -> bool:
         r = self._ssh([f"{self.cfg.remote_base}/{disk}", uuid, str(required), str(self.cfg.reserve_bytes)],
                       _norm(S_CHECK_CAP))
-        return r.returncode == 0
+        return self._remember(f"Проверка свободного места на {disk} (S_CHECK_CAP)", r)
 
     def prepare_remote(self, mount: str, stage: str, dest: str, uuid: str) -> bool:
-        return self._ssh([mount, stage, dest, uuid], S_PREPARE).returncode == 0
+        r = self._ssh([mount, stage, dest, uuid], S_PREPARE)
+        return self._remember("Подготовка удалённого staging (S_PREPARE)", r)
 
     def verify_remote(self, job: Path, mount: str, directory: str, uuid: str) -> bool:
         names = job_names(job)
         if not names:
+            self.last_error = "Проверка SHA-256: в локальном задании нет объектов"
             return False
         local = local_manifest(job)
         if not local:
+            self.last_error = "Проверка SHA-256: локальный манифест пуст"
             return False
         r = self._ssh([mount, directory, uuid, encode_names(names)], S_VERIFY)
-        if r.returncode != 0:
+        if not self._remember(f"Удалённая проверка SHA-256 (S_VERIFY, {directory})", r):
             return False
-        return r.stdout == local
+        if r.stdout != local:
+            self.last_error = f"Удалённая проверка SHA-256 ({directory}): манифесты не совпадают"
+            return False
+        return True
 
     def publish_remote(self, mount: str, stage: str, dest: str, uuid: str,
                        legacy_retry: bool, names: list[str]) -> PublishResult:
@@ -769,14 +913,17 @@ class SshRemote:
                "bash", "-s", "--", mount, stage, dest, uuid,
                "1" if legacy_retry else "0", encode_names(names)]
         r = subprocess.run(cmd, input=S_PUBLISH.encode(), capture_output=True)
+        self._remember("Публикация удалённых объектов (S_PUBLISH)", r)
         if r.returncode == 0:
             return PublishResult("ok")
+        detail = self.last_error
         if r.returncode == 73:
-            return PublishResult("conflict", r.stderr.decode(errors="replace").strip())
-        return PublishResult("error", r.stderr.decode(errors="replace").strip())
+            return PublishResult("conflict", detail)
+        return PublishResult("error", detail)
 
     def cleanup_remote_stage(self, mount: str, stage: str, uuid: str) -> bool:
-        return self._ssh([mount, stage, uuid], S_CLEANUP).returncode == 0
+        r = self._ssh([mount, stage, uuid], S_CLEANUP)
+        return self._remember("Очистка удалённого staging (S_CLEANUP)", r)
 
     def rsync_transfer(self, job: Path, mount: str, stage: str, uuid: str) -> bool:
         src = os.path.realpath(job)
@@ -786,12 +933,28 @@ class SshRemote:
             opts += ["--no-owner", "--no-group"]
         if self.cfg.rsync_checksum:
             opts += ["--checksum"]
-        wrapper = (f"cd -- '{mount}' && test \"$(findmnt -n -o UUID --target .)\" = '{uuid}' "
-                   f"&& flock -n '{mount}/.dl-import/rsync.lock' rsync")
-        opts += ["--rsync-path=" + wrapper]
-        # Keep rsync's progress and diagnostics attached to the terminal.
-        r = subprocess.run(["rsync", *opts, src + "/", f"{self.cfg.remote}:{stage}/"])
-        return r.returncode == 0
+        opts += ["--rsync-path=" + rsync_remote_wrapper(mount, uuid)]
+        # Keep progress attached to stdout and replay stderr with safe decoding.
+        r = subprocess.run(["rsync", *opts, src + "/", f"{self.cfg.remote}:{stage}/"],
+                           stderr=subprocess.PIPE)
+        stderr = getattr(r, "stderr", b"") or b""
+        detail = stderr.decode(errors="replace").strip() if isinstance(stderr, bytes) else str(stderr).strip()
+        if r.returncode != 0:
+            self.last_error = f"rsync: передача завершилась с кодом {r.returncode}"
+            if detail:
+                self.last_error += f": {detail}"
+            return False
+        self.last_error = ""
+        if detail:
+            err(f"rsync: {detail}")
+        return True
+
+
+def rsync_remote_wrapper(mount: str, uuid: str) -> str:
+    lock = f"{mount}/.dl-import/rsync.lock"
+    return (f"cd -- {shlex.quote(mount)} && "
+            f"test \"$(findmnt -n -o UUID --target .)\" = {shlex.quote(uuid)} && "
+            f"flock -n {shlex.quote(lock)} rsync")
 
 
 # ---------------------------------------------------------------- simulator (tests)
@@ -805,18 +968,19 @@ class Importer:
             Path(os.path.realpath(sys.argv[0])) if sys.argv and sys.argv[0] else Path(os.path.realpath(__file__)),
         }
 
+    def remote_detail(self, fallback: str) -> str:
+        detail = getattr(self.remote, "last_error", "")
+        return f"{fallback} ({detail})" if detail else fallback
+
     def pending_reservations(self, exclude: str):
         out = []
         for jname in self.store.jobs():
             if jname == exclude:
                 continue
-            st = self.store.read(jname)
-            if st is None or st.status == Status.COMPLETED:
+            completed, target_uuid = self.store.reservation_info(jname)
+            if completed:
                 continue
-            if st.target and st.target.startswith("uuid:"):
-                pu = st.target[5:]
-            else:
-                pu = "*"
+            pu = target_uuid or "*"
             jdir = self.cfg.dl_dir / jname
             for n in job_names(jdir):
                 out.append((pu, n))
@@ -837,6 +1001,14 @@ class Importer:
         return tgt
 
     def sync_job(self, job: Path) -> bool:
+        name = job.name
+        try:
+            return self._sync_job(job)
+        except (OSError, ValueError, RemoteError) as exc:
+            err(f"Задание {name}: {exc}. Локальные данные сохранены.")
+            return False
+
+    def _sync_job(self, job: Path) -> bool:
         name = job.name
         if not JOB_NAME.fullmatch(name) or job.is_symlink() or not job.is_dir():
             return False
@@ -871,22 +1043,22 @@ class Importer:
                 log("Нет подходящего диска с нужным запасом свободного места.")
                 return False
             if pr.kind != "ok":
-                err("Ошибка при обнаружении доступных дисков.")
+                err(pr.detail or self.remote_detail("Ошибка при обнаружении доступных дисков."))
                 return False
             try:
                 uuid = self.remote.get_disk_uuid(pr.disk)
-            except RemoteError:
-                err(f"Не удалось получить UUID диска {pr.disk}.")
+            except RemoteError as exc:
+                err(f"Не удалось получить UUID диска {pr.disk}: {exc}")
                 return False
             if not self.remote.check_disk_capacity(pr.disk, uuid, size):
-                log("Диск изменился или больше не располагает достаточным местом.")
+                err(self.remote_detail("Диск изменился или больше не располагает достаточным местом."))
                 return False
             self.store.set_target(name, uuid)
             state.target = f"uuid:{uuid}"
         try:
             disk = self.resolve_target(name, state)
-        except RemoteError:
-            log(f"Назначенный том недоступен: {state.target}. Локальные данные сохранены.")
+        except RemoteError as exc:
+            err(f"Назначенный том недоступен: {state.target}. Локальные данные сохранены. {exc}")
             return False
         state = self.store.read(name)
         if not state.target or not state.target.startswith("uuid:"):
@@ -919,23 +1091,23 @@ class Importer:
         while True:
             if status in {Status.READY, Status.TRANSFERRING}:
                 if not self.remote.check_mount_uuid(disk, uuid):
-                    log("Том отключён, сменился или не имеет необходимого резерва. Локальные данные сохранены.")
+                    err(self.remote_detail("Том отключён, сменился или не имеет необходимого резерва. Локальные данные сохранены."))
                     return False
                 if not self.remote.prepare_remote(mount, stage, dest, uuid):
-                    err("Не удалось подготовить staging на удалённом томе.")
+                    err(self.remote_detail("Не удалось подготовить staging на удалённом томе."))
                     return False
                 self.store.set_status(name, Status.TRANSFERRING)
                 log("Передача в staging через rsync...")
                 if not self.remote.rsync_transfer(job, mount, stage, uuid):
-                    log("Ошибка rsync. Частичные данные оставлены в staging для возобновления.")
+                    err(self.remote_detail("Ошибка rsync. Частичные данные оставлены в staging для возобновления."))
                     return False
                 if not self.remote.check_mount_uuid(disk, uuid):
-                    log("Том исчез или сменился после rsync. Локальные данные сохранены.")
+                    err(self.remote_detail("Том исчез или сменился после rsync. Локальные данные сохранены."))
                     return False
                 log("Проверка SHA-256 в staging...")
                 if not self.remote.verify_remote(job, mount, stage, uuid):
                     self.store.set_status(name, Status.TRANSFERRING)
-                    log("Проверка staging не пройдена. Локальные данные сохранены.")
+                    err(self.remote_detail("Проверка staging не пройдена. Локальные данные сохранены."))
                     return False
                 verified_now = True
                 self.store.set_status(name, Status.VERIFIED)
@@ -944,6 +1116,7 @@ class Importer:
                 if not verified_now:
                     if not self.remote.verify_remote(job, mount, stage, uuid):
                         self.store.set_status(name, Status.TRANSFERRING)
+                        err(self.remote_detail("Проверка staging не пройдена; повторяю передачу."))
                         status = Status.TRANSFERRING
                         continue
                     verified_now = True
@@ -953,17 +1126,17 @@ class Importer:
                 log("Публикация проверенных объектов в downloads...")
                 pr = self.remote.publish_remote(mount, stage, dest, uuid, legacy_retry, names)
                 if pr.kind == "conflict":
-                    log("Публикация заблокирована чужой коллизией имени. Ничего не перезаписано; "
-                        "устраните конфликт в downloads и повторите задание.")
+                    err("Публикация заблокирована чужой коллизией имени. Ничего не перезаписано; "
+                        "устраните конфликт в downloads и повторите задание. " + (pr.detail or ""))
                     return False
                 if pr.kind != "ok":
-                    log("Публикация не завершена. Задание сохранено для безопасного восстановления.")
+                    err(pr.detail or self.remote_detail("Публикация не завершена. Задание сохранено для безопасного восстановления."))
                     return False
                 if not self.remote.verify_remote(job, mount, dest, uuid):
-                    log("Проверка опубликованных файлов не пройдена. Локальные данные сохранены.")
+                    err(self.remote_detail("Проверка опубликованных файлов не пройдена. Локальные данные сохранены."))
                     return False
                 if not self.remote.cleanup_remote_stage(mount, stage, uuid):
-                    log("ВНИМАНИЕ: не удалось очистить staging; данные уже опубликованы.")
+                    err(self.remote_detail("ВНИМАНИЕ: не удалось очистить staging; данные уже опубликованы."))
                 self.store.write(name, JobState(Status.COMPLETED, state.target, False))
                 legacy_retry = False
                 status = Status.COMPLETED
@@ -972,13 +1145,13 @@ class Importer:
                 if not completed_now:
                     log("Проверка опубликованных файлов перед завершением...")
                     if not self.remote.verify_remote(job, mount, dest, uuid):
-                        log("Проверка не пройдена. Локальные данные сохранены.")
+                        err(self.remote_detail("Проверка не пройдена. Локальные данные сохранены."))
                         return False
                     completed_now = True
                 if self.cfg.paranoid_verify:
                     log("Дополнительная контрольная проверка перед удалением...")
                     if not self.remote.verify_remote(job, mount, dest, uuid):
-                        log("Повторная проверка не пройдена. Локальные данные сохранены.")
+                        err(self.remote_detail("Повторная проверка не пройдена. Локальные данные сохранены."))
                         return False
                 if self.cfg.keep_local:
                     log("Импорт завершён. Локальная копия сохранена.")
@@ -995,119 +1168,139 @@ class Importer:
     def resume_pending(self) -> bool:
         errors = stale = 0
         for name in self.store.jobs():
-            job = self.cfg.dl_dir / name
-            state = self.store.read(name)
-            status = state.status if state else None
-            if status in ACTIVE:
-                if not self.sync_job(job):
-                    errors += 1
-            elif status == Status.DOWNLOADING:
-                if not job.is_symlink() and job.is_dir() and any(job.iterdir()):
-                    if state.target and not state.target.startswith("uuid:"):
-                        try:
-                            self.resolve_target(name, state)
-                        except RemoteError:
-                            log(f"Не удалось мигрировать назначение незавершённого задания: {name}")
+            try:
+                job = self.cfg.dl_dir / name
+                state = self.store.read(name)
+                status = state.status if state else None
+                if status in ACTIVE:
+                    if not self.sync_job(job):
+                        errors += 1
+                elif status == Status.DOWNLOADING:
+                    if not job.is_symlink() and job.is_dir() and any(job.iterdir()):
+                        if state.target and not state.target.startswith("uuid:"):
+                            try:
+                                self.resolve_target(name, state)
+                            except RemoteError as exc:
+                                err(f"Не удалось мигрировать назначение задания {name}: {exc}")
+                                stale += 1
+                                continue
+                        if check_local_files(job):
+                            self.store.set_status(name, Status.READY)
+                            log(f"Восстанавливаю прерванное локальное задание: {name}")
+                            if not self.sync_job(job):
+                                errors += 1
+                        else:
+                            log(f"Задание требует ручной проверки: {name}")
                             stale += 1
-                            continue
-                    if check_local_files(job):
-                        self.store.set_status(name, Status.READY)
-                        log(f"Восстанавливаю прерванное локальное задание: {name}")
-                        if not self.sync_job(job):
-                            errors += 1
+                    elif not job.is_symlink() and job.is_dir():
+                        try:
+                            job.rmdir()
+                            self.store.remove(name)
+                            log(f"Удаляю пустую оболочку незавершённого задания: {name}")
+                        except OSError:
+                            log(f"Неоднозначное незавершённое задание: {name}")
+                            stale += 1
                     else:
-                        log(f"Задание требует ручной проверки: {name}")
                         stale += 1
-                elif not job.is_symlink() and job.is_dir():
-                    try:
-                        job.rmdir()
-                        self.store.remove(name)
-                        log(f"Удаляю пустую оболочку незавершённого задания: {name}")
-                    except OSError:
-                        log(f"Неоднозначное незавершённое задание: {name}")
-                        stale += 1
-                else:
+                elif status in {Status.FAILED, None}:
+                    log(f"Незавершённое задание требует внимания: {name} "
+                        f"({status.value if status else 'без статуса'})")
                     stale += 1
-            elif status in {Status.FAILED, None}:
-                log(f"Незавершённое задание требует внимания: {name} "
-                    f"({status.value if status else 'без статуса'})")
-                stale += 1
-            else:
-                log(f"Неизвестный статус задания: {name} ({status})")
-                stale += 1
+                else:
+                    log(f"Неизвестный статус задания: {name} ({status})")
+                    stale += 1
+            except (OSError, ValueError, RemoteError) as exc:
+                err(f"Задание {name}: {exc}. Остальная очередь продолжит обработку.")
+                errors += 1
         if errors or stale:
             log(f"Предыдущие задания: ошибок — {errors}, требуют внимания — {stale}.")
         return errors == 0 and stale == 0
 
-    def import_local(self) -> bool:
-        ensure_workdirs(self.cfg.import_src_dir)
+    def _import_item(self, item: Path) -> tuple[int, int]:
+        if item.is_symlink():
+            log(f"Пропускаю ссылку: {item}")
+            return 0, 0
+        if not item.exists():
+            err(f"Не найдено: {item}")
+            return 0, 1
+        special = check_specials(item)
+        nested_mount = check_tree_mounts(item) if item.is_dir() else None
+        if special is not None or nested_mount is not None:
+            reason = f"специальный файл или ссылка: {special}" if special is not None else nested_mount
+            err(f"Оставляю исходный объект на месте: {item} ({reason})")
+            return 0, 1
+
+        real = Path(os.path.realpath(item))
         dl_real = Path(os.path.realpath(self.cfg.dl_dir))
-        items = sorted(p for p in self.cfg.import_src_dir.iterdir() if not p.name.startswith("."))
+        if real in self.self_real:
+            log(f"Пропускаю сам скрипт: {item}")
+            return 0, 0
+        if str(real) == str(dl_real) or str(real).startswith(str(dl_real) + "/"):
+            return 0, 0
+        if item.is_dir() and empty_tree(item):
+            log(f"Пропускаю пустой каталог: {item.name}")
+            return 0, 0
+        if is_undone(item.name):
+            log(f"Пропускаю недокачанное: {item.name}")
+            return 0, 0
+        if has_undone_inside(item):
+            log(f"Пропускаю (внутри недокачанные файлы): {item.name}")
+            return 0, 0
+        if recently_modified(item):
+            log(f"Пропускаю (изменялось только что): {item.name}")
+            return 0, 0
+
+        log(f"Импорт: {item}")
+        job = Path(tempfile.mkdtemp(prefix="job.", dir=str(self.cfg.dl_dir)))
+        name = job.name
+        self.store.write(name, JobState(Status.DOWNLOADING))
+        im = local_mount_id(item)
+        jm = local_mount_id(job)
+        if im is None or jm is None or im != jm:
+            err(f"Отказываюсь перемещать объект между разными mount: {item}")
+            self.store.remove(name)
+            try:
+                job.rmdir()
+            except OSError:
+                pass
+            return 0, 1
+        try:
+            os.rename(item, job / item.name)
+        except OSError as exc:
+            err(f"Не удалось переместить {item}: {exc}")
+            self.store.set_status(name, Status.FAILED)
+            return 0, 1
+        self.store.set_status(name, Status.READY)
+        if not self.sync_job(job):
+            log(f"Задание сохранено локально: {job}")
+            return 1, 1
+        return 1, 0
+
+    def import_local(self) -> bool:
+        try:
+            ensure_workdirs(self.cfg.import_src_dir)
+            items = sorted(p for p in self.cfg.import_src_dir.iterdir() if not p.name.startswith("."))
+        except (OSError, ValueError) as exc:
+            err(f"Не удалось подготовить каталог импорта: {exc}")
+            return False
         if not items:
             log(f"Нечего отправлять из: {self.cfg.import_src_dir} (скрытые файлы пропускаются).")
             return True
+
         errors = count = 0
         for item in items:
-            if item.is_symlink():
-                log(f"Пропускаю ссылку: {item}")
-                continue
-            if not item.exists():
-                err(f"Не найдено: {item}")
-                errors += 1
-                continue
-            if check_specials(item) is not None or (item.is_dir() and check_tree_mounts(item) is not None):
-                err(f"Оставляю исходный объект на месте: {item}")
-                errors += 1
-                continue
-            real = Path(os.path.realpath(item))
-            if real in self.self_real:
-                log(f"Пропускаю сам скрипт: {item}")
-                continue
-            if str(real) == str(dl_real) or str(real).startswith(str(dl_real) + "/"):
-                continue
-            if item.is_dir() and empty_tree(item):
-                log(f"Пропускаю пустой каталог: {item.name}")
-                continue
-            if is_undone(item.name):
-                log(f"Пропускаю недокачанное: {item.name}")
-                continue
-            if has_undone_inside(item):
-                log(f"Пропускаю (внутри недокачанные файлы): {item.name}")
-                continue
-            if recently_modified(item):
-                log(f"Пропускаю (изменялось только что): {item.name}")
-                continue
-            log(f"Импорт: {item}")
-            job = Path(tempfile.mkdtemp(prefix="job.", dir=str(self.cfg.dl_dir)))
-            name = job.name
-            self.store.write(name, JobState(Status.DOWNLOADING))
-            im = local_mount_id(item)
-            jm = local_mount_id(job)
-            if im is None or jm is None or im != jm:
-                err(f"Отказываюсь перемещать объект между разными mount: {item}")
-                self.store.remove(name)
-                try:
-                    job.rmdir()
-                except OSError:
-                    pass
-                errors += 1
-                continue
             try:
-                os.rename(item, job / item.name)
-            except OSError:
-                err(f"Не удалось переместить: {item}")
-                self.store.set_status(name, Status.FAILED)
-                errors += 1
-                continue
-            self.store.set_status(name, Status.READY)
-            count += 1
-            if not self.sync_job(job):
-                log(f"Задание сохранено локально: {job}")
+                item_count, item_errors = self._import_item(item)
+                count += item_count
+                errors += item_errors
+            except (OSError, ValueError, RemoteError) as exc:
+                err(f"Не удалось подготовить объект {item}: {exc}. Исходные данные оставлены на месте.")
                 errors += 1
         log(f"Импортировано заданий: {count}, ошибок: {errors}")
         return errors == 0
 
     def show_status(self) -> None:
+        configure_stdio()
         jobs = self.store.jobs()
         if not jobs:
             log("Очередь пуста.")
@@ -1119,7 +1312,11 @@ class Importer:
                   f"{(st.target if st and st.target else '-')}")
 
     def run(self) -> bool:
-        ensure_workdirs(self.cfg.import_src_dir)
+        try:
+            ensure_workdirs(self.cfg.import_src_dir)
+        except (OSError, ValueError) as exc:
+            err(f"Не удалось подготовить локальную очередь: {exc}")
+            return False
         ok = self.resume_pending()
         ok = self.import_local() and ok
         return ok
@@ -1132,7 +1329,7 @@ def _local_preflight():
             raise RemoteError(f"Не найдена команда: {cmd}")
 
 
-def main(argv=None) -> int:
+def _main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         prog="raspberry-import", add_help=True,
         description="Import already-downloaded files to Raspberry Pi volumes over SSH+rsync.")
@@ -1199,6 +1396,25 @@ def main(argv=None) -> int:
     finally:
         fcntl.flock(lock_fd, fcntl.LOCK_UN)
         os.close(lock_fd)
+
+
+def _handle_signal(signum, _frame) -> None:
+    err("Прервано.")
+    cleanup_temporary_files()
+    raise SystemExit(128 + signum)
+
+
+def main(argv=None) -> int:
+    configure_stdio()
+    previous = {}
+    try:
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            previous[signum] = signal.getsignal(signum)
+            signal.signal(signum, _handle_signal)
+        return _main(argv)
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
 
 
 if __name__ == "__main__":
