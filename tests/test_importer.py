@@ -8,6 +8,8 @@ from pathlib import Path
 
 import pytest
 
+from sim_remote import SimRemote
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location("raspberry_import", ROOT / "raspberry_import.py")
@@ -41,7 +43,7 @@ def make_importer(tmp_path: Path, monkeypatch, *, reserve=100, keep_local=False,
         add_volume(base, "disk-b", UUID_B, size=2_000_000, used=200_000, avail=1_500_000)
     cfg = ri.Config(import_src_dir=src, remote_base=str(base), reserve_bytes=reserve,
                     keep_local=keep_local)
-    remote = ri.SimRemote(cfg)
+    remote = SimRemote(cfg)
     importer = ri.Importer(cfg, remote)
     monkeypatch.setattr(ri, "local_mount_id", lambda _path: "42")
     monkeypatch.setattr(ri, "recently_modified", lambda _path, seconds=30.0: False)
