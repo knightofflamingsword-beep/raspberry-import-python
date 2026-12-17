@@ -6,26 +6,13 @@ import shutil
 import stat
 from pathlib import Path
 
-from raspberry_import import (
-    Config,
-    PickResult,
-    PublishResult,
-    RemoteError,
-    job_names,
-    lexists,
-    local_manifest,
-    valid_disk_name,
-    valid_uuid,
-)
-
-
-def manifest_for_names(directory, names):
+def manifest_for_names(directory, names, ri):
     """Build the remote-side manifest for the local filesystem simulator."""
     records = []
     root_dev = os.lstat(directory).st_dev
     for name in names:
         top = directory / name
-        if not os.path.lexists(top):
+        if not os.path.self.ri.lexists(top):
             continue
         if top.is_symlink():
             return b"INVALID_SYMLINK"
@@ -57,8 +44,9 @@ def manifest_for_names(directory, names):
 class SimRemote:
     """Mimics the remote side on a local tree. Volumes are child dirs of remote_base
     carrying .uuid / .capacity marker files."""
-    def __init__(self, cfg: Config):
+    def __init__(self, cfg, ri):
         self.cfg = cfg
+        self.ri = ri
         self.base = Path(cfg.remote_base)
         self.fail_rsync = False
         self.fail_publish_once = False
@@ -85,21 +73,21 @@ class SimRemote:
 
     def get_disk_uuid(self, disk):
         vol = self.base / disk
-        if not valid_disk_name(disk) or not (vol / ".uuid").is_file():
-            raise RemoteError("no uuid")
+        if not self.ri.valid_disk_name(disk) or not (vol / ".uuid").is_file():
+            raise self.ri.RemoteError("no uuid")
         u = self._uuid(vol)
-        if not valid_uuid(u) or u == self._root_uuid():
-            raise RemoteError("bad uuid")
+        if not self.ri.valid_uuid(u) or u == self._root_uuid():
+            raise self.ri.RemoteError("bad uuid")
         if sum(1 for v in self._volumes() if self._uuid(v) == u) != 1:
-            raise RemoteError("ambiguous")
+            raise self.ri.RemoteError("ambiguous")
         return u
 
     def find_mount_for_uuid(self, uuid):
-        if not valid_uuid(uuid) or uuid == self._root_uuid():
-            raise RemoteError("bad uuid")
+        if not self.ri.valid_uuid(uuid) or uuid == self._root_uuid():
+            raise self.ri.RemoteError("bad uuid")
         matches = [v.name for v in self._volumes() if self._uuid(v) == uuid]
         if len(matches) != 1:
-            raise RemoteError("ambiguous/offline")
+            raise self.ri.RemoteError("ambiguous/offline")
         return matches[0]
 
     def pick_disk(self, required, names, reservations):
@@ -109,15 +97,15 @@ class SimRemote:
         root = self._root_uuid()
         for vol in self._volumes():
             u = self._uuid(vol)
-            if not valid_uuid(u) or u == root:
+            if not self.ri.valid_uuid(u) or u == root:
                 continue
             if sum(1 for v in self._volumes() if self._uuid(v) == u) != 1:
                 continue
             dest = vol / self.cfg.remote_download_dir
             staging = vol / ".dl-import" / "staging"
-            if any(lexists(dest / n) for n in names):
+            if any(self.ri.lexists(dest / n) for n in names):
                 continue
-            if staging.is_dir() and any(lexists(sd / n)
+            if staging.is_dir() and any(self.ri.lexists(sd / n)
                                         for sd in staging.iterdir() if sd.is_dir()
                                         for n in names):
                 continue
@@ -137,10 +125,10 @@ class SimRemote:
                 best_fill = fill
                 best = vol.name
         if best:
-            return PickResult("ok", best)
+            return self.ri.PickResult("ok", best)
         if name_clash:
-            return PickResult("name_reserved")
-        return PickResult("no_capacity")
+            return self.ri.PickResult("name_reserved")
+        return self.ri.PickResult("no_capacity")
 
     def check_mount_uuid(self, disk, uuid):
         vol = self.base / disk
@@ -163,13 +151,13 @@ class SimRemote:
         return True
 
     def verify_remote(self, job, mount, directory, uuid):
-        names = job_names(job)
+        names = self.ri.job_names(job)
         if not names:
             return False
-        local = local_manifest(job)
+        local = self.ri.local_manifest(job)
         if not local:
             return False
-        return manifest_for_names(Path(directory), names) == local
+        return manifest_for_names(Path(directory), names, self.ri) == local
 
     def publish_remote(self, mount, stage, dest, uuid, legacy_retry, names):
         stage = Path(stage)
@@ -181,27 +169,27 @@ class SimRemote:
         for n in names:
             src = stage / n
             dst = dest / n
-            if self.fail_publish_once and not self._published_once and lexists(src):
+            if self.fail_publish_once and not self._published_once and self.ri.lexists(src):
                 self._published_once = True
-                return PublishResult("error", "simulated publish interruption")
-            if lexists(src):
-                if lexists(dst):
+                return self.ri.PublishResult("error", "simulated publish interruption")
+            if self.ri.lexists(src):
+                if self.ri.lexists(dst):
                     if legacy_retry:
                         q = quarantine / n
-                        if lexists(q):
-                            return PublishResult("error", "conflict in dest and quarantine")
+                        if self.ri.lexists(q):
+                            return self.ri.PublishResult("error", "conflict in dest and quarantine")
                         os.rename(dst, q)
                     else:
-                        return PublishResult("conflict", f"'{dst}' exists; not overwriting foreign data")
+                        return self.ri.PublishResult("conflict", f"'{dst}' exists; not overwriting foreign data")
                 os.rename(src, dst)
                 if self.fail_publish_after_first and not self._published_once:
                     self._published_once = True
-                    return PublishResult("error", "simulated interruption after first rename")
-            elif lexists(dst):
+                    return self.ri.PublishResult("error", "simulated interruption after first rename")
+            elif self.ri.lexists(dst):
                 pass
             else:
-                return PublishResult("error", f"missing in both: {n}")
-        return PublishResult("ok")
+                return self.ri.PublishResult("error", f"missing in both: {n}")
+        return self.ri.PublishResult("ok")
 
     def cleanup_remote_stage(self, mount, stage, uuid):
         shutil.rmtree(stage, ignore_errors=True)
@@ -212,7 +200,7 @@ class SimRemote:
             return False
         stage = Path(stage)
         stage.mkdir(parents=True, exist_ok=True)
-        src_names = set(job_names(job))
+        src_names = set(self.ri.job_names(job))
         for existing in list(stage.iterdir()):
             if existing.name not in src_names:
                 if existing.is_dir() and not existing.is_symlink():
@@ -222,7 +210,7 @@ class SimRemote:
         for n in src_names:
             s = job / n
             d = stage / n
-            if lexists(d):
+            if self.ri.lexists(d):
                 if d.is_dir() and not d.is_symlink():
                     shutil.rmtree(d)
                 else:
