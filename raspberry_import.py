@@ -446,8 +446,8 @@ normalize_uint() {
     local LC_ALL=C
     [[ "$value" =~ ^[0-9]+$ ]] || return 1
     while (( ${#value} > 1 )) && [[ "${value:0:1}" == 0 ]]; do value="${value:1}"; done
-    (( \${#value} <= 19 )) || return 1
-    if (( \${#value} == 19 )) && [[ "$value" > "9223372036854775807" ]]; then return 1; fi
+    (( ${#value} <= 19 )) || return 1
+    if (( ${#value} == 19 )) && [[ "$value" > "9223372036854775807" ]]; then return 1; fi
     printf '%s\n' "$value"
 }
 """
@@ -1083,7 +1083,8 @@ class Importer:
                 log("Нет подходящего диска: имя одного из объектов зарезервировано другим ожидающим заданием.")
                 return False
             if pr.kind == "no_capacity":
-                log("Нет подходящего диска с нужным запасом свободного места.")                return False
+                log("Нет подходящего диска с нужным запасом свободного места.")
+                return False
             if pr.kind != "ok":
                 err("Ошибка при обнаружении доступных дисков.")
                 return False
