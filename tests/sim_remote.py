@@ -12,7 +12,7 @@ def manifest_for_names(directory, names, ri):
     root_dev = os.lstat(directory).st_dev
     for name in names:
         top = directory / name
-        if not os.path.self.ri.lexists(top):
+        if not os.path.lexists(top):
             continue
         if top.is_symlink():
             return b"INVALID_SYMLINK"
