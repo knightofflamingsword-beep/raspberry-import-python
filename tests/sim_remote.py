@@ -1,7 +1,9 @@
 """Local simulation of the Raspberry Pi remote used by integration tests."""
 
+import hashlib
 import os
 import shutil
+import stat
 from pathlib import Path
 
 from raspberry_import import (
@@ -12,10 +14,44 @@ from raspberry_import import (
     job_names,
     lexists,
     local_manifest,
-    manifest_for_names,
     valid_disk_name,
     valid_uuid,
 )
+
+
+def manifest_for_names(directory, names):
+    """Build the remote-side manifest for the local filesystem simulator."""
+    records = []
+    root_dev = os.lstat(directory).st_dev
+    for name in names:
+        top = directory / name
+        if not os.path.lexists(top):
+            continue
+        if top.is_symlink():
+            return b"INVALID_SYMLINK"
+        if top.is_file():
+            digest = hashlib.sha256(top.read_bytes()).hexdigest()
+            records.append(digest.encode() + b"  " + os.fsencode("./" + name) + b"\\0")
+            continue
+        for current, dirs, files in os.walk(top, followlinks=False):
+            path = Path(current)
+            if os.lstat(path).st_dev != root_dev:
+                dirs[:] = []
+                continue
+            if any((path / child).is_symlink() for child in dirs):
+                return b"INVALID_SYMLINK"
+            for filename in files:
+                item = path / filename
+                mode = os.lstat(item).st_mode
+                if stat.S_ISLNK(mode):
+                    return b"INVALID_SYMLINK"
+                if not stat.S_ISREG(mode):
+                    continue
+                digest = hashlib.sha256(item.read_bytes()).hexdigest()
+                relative = os.fsencode("./" + os.path.relpath(item, directory))
+                records.append(digest.encode() + b"  " + relative + b"\\0")
+    records.sort()
+    return b"".join(records)
 
 
 class SimRemote:
