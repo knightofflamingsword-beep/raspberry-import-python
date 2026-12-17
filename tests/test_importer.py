@@ -8,8 +8,6 @@ from pathlib import Path
 
 import pytest
 
-from sim_remote import SimRemote
-
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location("raspberry_import", ROOT / "raspberry_import.py")
@@ -17,6 +15,8 @@ assert SPEC and SPEC.loader
 ri = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = ri
 SPEC.loader.exec_module(ri)
+
+from sim_remote import SimRemote
 
 
 ROOT_UUID = "ROOT-UUID-000"
