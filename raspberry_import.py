@@ -908,7 +908,11 @@ class SshRemote:
         return False
 
     def _ssh(self, args: list[str], script: str) -> subprocess.CompletedProcess:
-        cmd = ["ssh", *SSH_OPTS, self.cfg.remote, "bash", "-s", "--", *args]
+        # OpenSSH sends the remote command as a shell command string. Passing
+        # argv elements separately drops empty arguments and breaks paths with
+        # spaces or quotes, so serialize the complete command for the remote shell.
+        remote_command = shlex.join(["bash", "-s", "--", *map(str, args)])
+        cmd = ["ssh", *SSH_OPTS, self.cfg.remote, remote_command]
         return subprocess.run(cmd, input=script.encode(), capture_output=True)
 
     def preflight(self) -> None:
@@ -1003,9 +1007,12 @@ class SshRemote:
     def publish_remote(self, mount: str, stage: str, dest: str, uuid: str,
                        legacy_retry: bool, names: list[str]) -> PublishResult:
         lock = f"{mount}/.dl-import/lock"
-        cmd = ["ssh", *SSH_OPTS, self.cfg.remote, "flock", "-w", "30", "-x", "--", lock,
-               "bash", "-s", "--", mount, stage, dest, uuid,
-               "1" if legacy_retry else "0", encode_names(names)]
+        remote_command = shlex.join([
+            "flock", "-w", "30", "-x", "--", lock,
+            "bash", "-s", "--", mount, stage, dest, uuid,
+            "1" if legacy_retry else "0", encode_names(names),
+        ])
+        cmd = ["ssh", *SSH_OPTS, self.cfg.remote, remote_command]
         r = subprocess.run(cmd, input=S_PUBLISH.encode(), capture_output=True)
         self._remember("Публикация удалённых объектов (S_PUBLISH)", r)
         if r.returncode == 0:
