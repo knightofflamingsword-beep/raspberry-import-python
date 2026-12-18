@@ -679,14 +679,18 @@ for mount in "$base"/*; do
     [[ "$ou" == "$uuid" ]] && um=$((um+1))
   done
   (( um == 1 )) || continue
-  [[ ! -L "$mount/.dl-import" && ! -L "$mount/.dl-import/staging" ]] || continue
+  dest_path="$mount/$dldir"
+  stage_root="$dest_path/.staging"
+  [[ ! -L "$dest_path" && ! -L "$stage_root" ]] || continue
+  [[ ! -e "$stage_root" || -d "$stage_root" ]] || continue
   clash=0
   for n in "${names[@]}"; do
     if [[ -e "$mount/$dldir/$n" || -L "$mount/$dldir/$n" ]]; then clash=1; break; fi
   done
   (( clash )) && continue
-  for ps in "$mount/.dl-import/staging/"*; do
+  for ps in "$stage_root/"*; do
     [[ -d "$ps" && ! -L "$ps" ]] || continue
+    [[ "$(basename -- "$ps")" == "quarantine" ]] && continue
     for n in "${names[@]}"; do
       if [[ -e "$ps/$n" || -L "$ps/$n" ]]; then clash=1; break; fi
     done
@@ -759,31 +763,34 @@ mountpoint -q "$mount" || { echo "not a mounted volume: $mount" >&2; exit 1; }
 actual=$(findmnt -n -o UUID --target "$mount" | awk 'NF {print $1; exit}')
 [[ "$actual" == "$expected" ]] || { echo "foreign volume: expected UUID $expected, found $actual at $mount" >&2; exit 1; }
 real_mount=$(realpath -e -- "$mount")
-meta="$mount/.dl-import"; staging="$meta/staging"; lock="$meta/lock"
-[[ ! -L "$meta" && ! -L "$staging" && ! -L "$lock" && ! -L "$dest" ]] || {
-  echo "symlink in staging or destination path on $mount" >&2; exit 1;
-}
-mkdir -p -- "$staging" || { echo "cannot create staging directory on $mount" >&2; exit 1; }
-[[ -f "$lock" || ! -e "$lock" ]] || { echo "invalid lock path: $lock" >&2; exit 1; }
-: >> "$lock"
-# Validate existing parents before mkdir so a malformed path never creates
-# directories outside the selected filesystem.
-for path in "$dest" "$stage"; do
-  parent="${path%/*}"
-  rp=$(realpath -e -- "$parent") || { echo "parent directory does not exist: $parent" >&2; exit 1; }
-  case "$rp/" in "$real_mount/"*) ;; *) echo "path escapes volume: $path (parent $rp)" >&2; exit 1 ;; esac
-  pu=$(findmnt -n -o UUID --target "$parent" | awk 'NF {print $1; exit}')
-  [[ "$pu" == "$expected" ]] || { echo "path parent is on a foreign volume: $parent (UUID $pu)" >&2; exit 1; }
-done
+parent=$(dirname -- "$dest")
+rp=$(realpath -e -- "$parent") || { echo "destination parent does not exist: $parent" >&2; exit 1; }
+case "$rp/" in "$real_mount/"*) ;; *) echo "destination parent escapes volume: $dest (parent $rp)" >&2; exit 1 ;; esac
+pu=$(findmnt -n -o UUID --target "$parent" | awk 'NF {print $1; exit}')
+[[ "$pu" == "$expected" ]] || { echo "destination parent is on a foreign volume: $parent (UUID $pu)" >&2; exit 1; }
 [[ ! -L "$dest" ]] || { echo "destination path is a symlink: $dest" >&2; exit 1; }
-[[ ! -L "$stage" ]] || { echo "staging path is a symlink: $stage" >&2; exit 1; }
-mkdir -p -- "$dest" "$stage" || { echo "cannot create destination or staging path" >&2; exit 1; }
-for path in "$dest" "$staging" "$stage"; do
-  rp=$(realpath -e -- "$path")
-  case "$rp/" in "$real_mount/"*) ;; *) echo "path escapes volume: $path -> $rp" >&2; exit 1 ;; esac
-  pu=$(findmnt -n -o UUID --target "$path" | awk 'NF {print $1; exit}')
-  [[ "$pu" == "$expected" ]] || { echo "path is on a foreign volume: $path (UUID $pu)" >&2; exit 1; }
-done
+[[ ! -e "$dest" || -d "$dest" ]] || { echo "destination path is not a directory: $dest" >&2; exit 1; }
+mkdir -p -- "$dest" || { echo "cannot create destination directory: $dest" >&2; exit 1; }
+rd=$(realpath -e -- "$dest")
+case "$rd/" in "$real_mount/"*) ;; *) echo "destination path escapes volume: $dest -> $rd" >&2; exit 1 ;; esac
+du=$(findmnt -n -o UUID --target "$dest" | awk 'NF {print $1; exit}')
+[[ "$du" == "$expected" ]] || { echo "destination path is on a foreign volume: $dest (UUID $du)" >&2; exit 1; }
+staging="$dest/.staging"
+[[ ! -L "$staging" ]] || { echo "staging path is a symlink: $staging" >&2; exit 1; }
+[[ ! -e "$staging" || -d "$staging" ]] || { echo "staging path is not a directory: $staging" >&2; exit 1; }
+[[ "$(dirname -- "$stage")" == "$staging" ]] || { echo "staging job path escapes volume or staging root: $stage" >&2; exit 1; }
+mkdir -p -- "$staging" || { echo "cannot create staging directory: $staging" >&2; exit 1; }
+rs=$(realpath -e -- "$staging")
+case "$rs/" in "$rd/"*) ;; *) echo "staging path escapes destination: $staging -> $rs" >&2; exit 1 ;; esac
+su=$(findmnt -n -o UUID --target "$staging" | awk 'NF {print $1; exit}')
+[[ "$su" == "$expected" ]] || { echo "staging path is on a foreign volume: $staging (UUID $su)" >&2; exit 1; }
+[[ ! -L "$stage" ]] || { echo "staging job path is a symlink: $stage" >&2; exit 1; }
+[[ ! -e "$stage" || -d "$stage" ]] || { echo "staging job path is not a directory: $stage" >&2; exit 1; }
+mkdir -p -- "$stage" || { echo "cannot create staging job directory: $stage" >&2; exit 1; }
+rstage=$(realpath -e -- "$stage")
+case "$rstage/" in "$rs/"*) ;; *) echo "staging job path escapes staging root: $stage -> $rstage" >&2; exit 1 ;; esac
+stage_uuid=$(findmnt -n -o UUID --target "$stage" | awk 'NF {print $1; exit}')
+[[ "$stage_uuid" == "$expected" ]] || { echo "staging job path is on a foreign volume: $stage (UUID $stage_uuid)" >&2; exit 1; }
 """
 
 S_VERIFY = r"""
@@ -821,20 +828,26 @@ mountpoint -q "$mount" || { echo "not a mounted volume: $mount" >&2; exit 1; }
 actual=$(findmnt -n -o UUID --target "$mount" | awk 'NF {print $1; exit}')
 [[ "$actual" == "$expected" ]] || { echo "foreign volume: expected UUID $expected, found $actual at $mount" >&2; exit 1; }
 real_mount=$(realpath -e -- "$mount")
-for path in "$stage" "$dest"; do
+staging="$dest/.staging"
+[[ ! -L "$stage" && ! -L "$dest" && ! -L "$staging" ]] || { echo "publish stage, staging root, or destination is a symlink" >&2; exit 1; }
+[[ "$(dirname -- "$stage")" == "$staging" ]] || { echo "publish stage is outside staging root: $stage" >&2; exit 1; }
+for path in "$stage" "$dest" "$staging"; do
   rp=$(realpath -e -- "$path") || { echo "publish path does not exist: $path" >&2; exit 1; }
   case "$rp/" in "$real_mount/"*) ;; *) echo "publish path escapes volume: $path -> $rp" >&2; exit 1 ;; esac
   pu=$(findmnt -n -o UUID --target "$path" | awk 'NF {print $1; exit}')
   [[ "$pu" == "$expected" ]] || { echo "publish path is on a foreign volume: $path (UUID $pu)" >&2; exit 1; }
 done
-[[ ! -L "$stage" && ! -L "$dest" ]] || { echo "publish stage or destination is a symlink" >&2; exit 1; }
-quarantine="$mount/.dl-import/quarantine/${stage##*/}"
+real_staging=$(realpath -e -- "$staging")
+real_stage=$(realpath -e -- "$stage")
+case "$real_stage/" in "$real_staging/"*) ;; *) echo "publish stage escapes staging root: $stage -> $real_stage" >&2; exit 1 ;; esac
+quarantine="$staging/quarantine/$(basename -- "$stage")"
 if [[ "$legacy_retry" == 1 ]]; then
-  [[ ! -L "$mount/.dl-import/quarantine" ]] || { echo "quarantine path is a symlink" >&2; exit 1; }
+  [[ ! -L "$staging/quarantine" ]] || { echo "quarantine path is a symlink" >&2; exit 1; }
+  [[ ! -e "$staging/quarantine" || -d "$staging/quarantine" ]] || { echo "quarantine path is not a directory" >&2; exit 1; }
   mkdir -p -- "$quarantine" || { echo "cannot create quarantine path: $quarantine" >&2; exit 1; }
   [[ ! -L "$quarantine" ]] || { echo "quarantine path is a symlink: $quarantine" >&2; exit 1; }
   rq=$(realpath -e -- "$quarantine")
-  case "$rq/" in "$real_mount/"*) ;; *) echo "quarantine path escapes volume: $quarantine -> $rq" >&2; exit 1 ;; esac
+  case "$rq/" in "$real_staging/"*) ;; *) echo "quarantine path escapes staging root: $quarantine -> $rq" >&2; exit 1 ;; esac
   qu=$(findmnt -n -o UUID --target "$quarantine" | awk 'NF {print $1; exit}')
   [[ "$qu" == "$expected" ]] || { echo "quarantine path is on a foreign volume: $quarantine (UUID $qu)" >&2; exit 1; }
 fi
@@ -872,11 +885,23 @@ mount="$1"; stage="$2"; expected="$3"
 mountpoint -q "$mount" || { echo "not a mounted volume: $mount" >&2; exit 1; }
 actual=$(findmnt -n -o UUID --target "$mount" | awk 'NF {print $1; exit}')
 [[ "$actual" == "$expected" ]] || { echo "foreign volume: expected UUID $expected, found $actual at $mount" >&2; exit 1; }
-real_mount=$(realpath -e -- "$mount"); rs=$(realpath -e -- "$stage")
-case "$rs/" in "$real_mount/"*) ;; *) echo "cleanup path escapes volume: $stage -> $rs" >&2; exit 1 ;; esac
-su=$(findmnt -n -o UUID --target "$stage" | awk 'NF {print $1; exit}')
-[[ "$su" == "$expected" ]] || { echo "cleanup path is on a foreign volume: $stage (UUID $su)" >&2; exit 1; }
+staging_root=$(dirname -- "$stage")
+[[ "$(basename -- "$staging_root")" == ".staging" ]] || { echo "cleanup stage is not in a .staging directory: $stage" >&2; exit 1; }
+[[ ! -L "$stage" && ! -L "$staging_root" && -d "$stage" && -d "$staging_root" ]] || {
+  echo "cleanup stage or staging root is missing, unsafe, or not a directory" >&2; exit 1;
+}
+real_mount=$(realpath -e -- "$mount")
+real_staging=$(realpath -e -- "$staging_root")
+rs=$(realpath -e -- "$stage")
+case "$real_staging/" in "$real_mount/"*) ;; *) echo "cleanup staging root escapes volume: $staging_root -> $real_staging" >&2; exit 1 ;; esac
+case "$rs/" in "$real_staging/"*) ;; *) echo "cleanup path escapes staging root: $stage -> $rs" >&2; exit 1 ;; esac
+for path in "$staging_root" "$stage"; do
+  su=$(findmnt -n -o UUID --target "$path" | awk 'NF {print $1; exit}')
+  [[ "$su" == "$expected" ]] || { echo "cleanup path is on a foreign volume: $path (UUID $su)" >&2; exit 1; }
+done
 rm -rf -- "$stage"
+rmdir -- "$staging_root/quarantine/$(basename -- "$stage")" 2>/dev/null || true
+rmdir -- "$staging_root/quarantine" 2>/dev/null || true
 """
 
 
@@ -1006,7 +1031,7 @@ class SshRemote:
 
     def publish_remote(self, mount: str, stage: str, dest: str, uuid: str,
                        legacy_retry: bool, names: list[str]) -> PublishResult:
-        lock = f"{mount}/.dl-import/lock"
+        lock = f"{dest}/.staging"
         remote_command = shlex.join([
             "flock", "-w", "30", "-x", "--", lock,
             "bash", "-s", "--", mount, stage, dest, uuid,
@@ -1034,7 +1059,7 @@ class SshRemote:
             opts += ["--no-owner", "--no-group"]
         if self.cfg.rsync_checksum:
             opts += ["--checksum"]
-        opts += ["--rsync-path=" + rsync_remote_wrapper(mount, uuid)]
+        opts += ["--rsync-path=" + rsync_remote_wrapper(mount, uuid, self.cfg.remote_download_dir)]
 
         self.last_warnings: list[str] = []
         process = subprocess.Popen(
@@ -1073,8 +1098,8 @@ class SshRemote:
         return True
 
 
-def rsync_remote_wrapper(mount: str, uuid: str) -> str:
-    lock = f"{mount}/.dl-import/rsync.lock"
+def rsync_remote_wrapper(mount: str, uuid: str, download_dir: str = "downloads") -> str:
+    lock = f"{mount}/{download_dir}/.staging"
     return (f"cd -- {shlex.quote(mount)} && "
             f"test \"$(findmnt -n -o UUID --target .)\" = {shlex.quote(uuid)} && "
             f"flock -n {shlex.quote(lock)} rsync")
@@ -1191,7 +1216,7 @@ class Importer:
             return False
         mount = f"{self.cfg.remote_base}/{disk}"
         dest = f"{mount}/{self.cfg.remote_download_dir}"
-        stage = f"{mount}/.dl-import/staging/{name}"
+        stage = f"{dest}/.staging/{name}"
         legacy_retry = state.legacy_retry
         log("\n========================================")
         log(f"Задание: {name}\nРазмер: {size} байт\nТом: {disk} (UUID {uuid})")
