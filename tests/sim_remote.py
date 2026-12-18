@@ -102,11 +102,12 @@ class SimRemote:
             if sum(1 for v in self._volumes() if self._uuid(v) == u) != 1:
                 continue
             dest = vol / self.cfg.remote_download_dir
-            staging = vol / ".dl-import" / "staging"
+            staging = dest / ".staging"
             if any(self.ri.lexists(dest / n) for n in names):
                 continue
             if staging.is_dir() and any(self.ri.lexists(sd / n)
-                                        for sd in staging.iterdir() if sd.is_dir()
+                                        for sd in staging.iterdir()
+                                        if sd.is_dir() and sd.name != "quarantine"
                                         for n in names):
                 continue
             size, used, avail = self._cap(vol)
@@ -147,7 +148,8 @@ class SimRemote:
     def prepare_remote(self, mount, stage, dest, uuid):
         Path(stage).mkdir(parents=True, exist_ok=True)
         Path(dest).mkdir(parents=True, exist_ok=True)
-        (Path(mount) / ".dl-import").mkdir(exist_ok=True)
+        staging_root = Path(dest) / ".staging"
+        staging_root.mkdir(parents=True, exist_ok=True)
         return True
 
     def verify_remote(self, job, mount, directory, uuid):
@@ -163,7 +165,7 @@ class SimRemote:
         stage = Path(stage)
         dest = Path(dest)
         dest.mkdir(parents=True, exist_ok=True)
-        quarantine = Path(mount) / ".dl-import" / "quarantine" / stage.name
+        quarantine = dest / ".staging" / "quarantine" / stage.name
         if legacy_retry:
             quarantine.mkdir(parents=True, exist_ok=True)
         for n in names:
@@ -192,7 +194,14 @@ class SimRemote:
         return self.ri.PublishResult("ok")
 
     def cleanup_remote_stage(self, mount, stage, uuid):
+        stage = Path(stage)
         shutil.rmtree(stage, ignore_errors=True)
+        staging_root = stage.parent
+        shutil.rmtree(staging_root / "quarantine" / stage.name, ignore_errors=True)
+        try:
+            (staging_root / "quarantine").rmdir()
+        except OSError:
+            pass
         return True
 
     def rsync_transfer(self, job, mount, stage, uuid):
