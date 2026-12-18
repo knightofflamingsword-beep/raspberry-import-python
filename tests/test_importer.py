@@ -485,8 +485,8 @@ def prepare_publish_tree(tmp_path):
     mount = tmp_path / "volume"
     stage = mount / "downloads" / ".staging" / "job.test"
     dest = mount / "downloads"
-    stage.mkdir(parents=True)
     dest.mkdir(parents=True)
+    stage.mkdir(parents=True)
     return mount, stage, dest
 
 
