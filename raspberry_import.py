@@ -886,7 +886,7 @@ mountpoint -q "$mount" || { echo "not a mounted volume: $mount" >&2; exit 1; }
 actual=$(findmnt -n -o UUID --target "$mount" | awk 'NF {print $1; exit}')
 [[ "$actual" == "$expected" ]] || { echo "foreign volume: expected UUID $expected, found $actual at $mount" >&2; exit 1; }
 staging_root=$(dirname -- "$stage")
-[[ "$(basename -- "$staging_root")" == ".staging" ]] || { echo "cleanup stage is not in a .staging directory: $stage" >&2; exit 1; }
+[[ "$(basename -- "$staging_root")" == ".staging" ]] || { echo "cleanup staging path escapes volume or is not in a .staging directory: $stage" >&2; exit 1; }
 [[ ! -L "$stage" && ! -L "$staging_root" && -d "$stage" && -d "$staging_root" ]] || {
   echo "cleanup stage or staging root is missing, unsafe, or not a directory" >&2; exit 1;
 }
