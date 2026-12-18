@@ -830,7 +830,7 @@ actual=$(findmnt -n -o UUID --target "$mount" | awk 'NF {print $1; exit}')
 real_mount=$(realpath -e -- "$mount")
 staging="$dest/.staging"
 [[ ! -L "$stage" && ! -L "$dest" && ! -L "$staging" ]] || { echo "publish stage, staging root, or destination is a symlink" >&2; exit 1; }
-[[ "$(dirname -- "$stage")" == "$staging" ]] || { echo "publish stage is outside staging root: $stage" >&2; exit 1; }
+[[ "$(dirname -- "$stage")" == "$staging" ]] || { echo "publish path escapes volume or staging root: $stage" >&2; exit 1; }
 for path in "$stage" "$dest" "$staging"; do
   rp=$(realpath -e -- "$path") || { echo "publish path does not exist: $path" >&2; exit 1; }
   case "$rp/" in "$real_mount/"*) ;; *) echo "publish path escapes volume: $path -> $rp" >&2; exit 1 ;; esac
