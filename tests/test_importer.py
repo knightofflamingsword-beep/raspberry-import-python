@@ -246,7 +246,7 @@ def test_sim_remote_excludes_name_in_downloads_even_broken_symlink(tmp_path, mon
 
 def test_sim_remote_excludes_name_in_remote_staging(tmp_path, monkeypatch):
     _, base, _, remote, _ = make_importer(tmp_path, monkeypatch, volumes=1)
-    stage = base / "disk-a" / "downloads" / ".staging" / "job.foreign"
+    stage = base / "disk-a" / "downloads" / ".dl-import" / "staging" / "job.foreign"
     stage.mkdir(parents=True)
     (stage / "blocked.bin").write_text("partial")
     assert remote.pick_disk(1000, ["blocked.bin"], []).kind == "no_capacity"
@@ -415,13 +415,13 @@ def test_publish_remote_uses_timeout_and_maps_conflict(monkeypatch, tmp_path):
         return subprocess.CompletedProcess(cmd, 73, b"", b"foreign collision")
 
     monkeypatch.setattr(ri.subprocess, "run", fake_run)
-    result = remote.publish_remote("/mnt/disk-a", "/mnt/disk-a/downloads/.staging/job.x",
+    result = remote.publish_remote("/mnt/disk-a", "/mnt/disk-a/downloads/.dl-import/staging/job.x",
                                    "/mnt/disk-a/downloads", UUID_A, False, ["one.bin"])
     assert result.kind == "conflict"
     remote_args = ri.shlex.split(seen["cmd"][-1])
     assert remote_args[:5] == ["flock", "-w", "30", "-x", "--"]
     assert remote_args[5:10] == [
-        "/mnt/disk-a/downloads/.staging", "bash", "-s", "--", "/mnt/disk-a"
+        "/mnt/disk-a/downloads/.dl-import/lock", "bash", "-s", "--", "/mnt/disk-a"
     ]
 
 
@@ -451,7 +451,7 @@ def test_rsync_always_uses_absolute_source_path_for_colon_directory(monkeypatch,
         return FakeProcess()
 
     monkeypatch.setattr(ri.subprocess, "Popen", fake_popen)
-    assert remote.rsync_transfer(job, "/mnt/disk-a", "/mnt/disk-a/downloads/.staging/job.example", UUID_A)
+    assert remote.rsync_transfer(job, "/mnt/disk-a", "/mnt/disk-a/downloads/.dl-import/staging/job.example", UUID_A)
     source_arg = seen["cmd"][-2]
     assert source_arg.startswith("/") and source_arg.endswith("/")
     assert ":colon" in source_arg
@@ -483,7 +483,7 @@ def run_publish_snippet(tmp_path, mount, stage, dest, names, *, legacy_retry=Fal
 
 def prepare_publish_tree(tmp_path):
     mount = tmp_path / "volume"
-    stage = mount / "downloads" / ".staging" / "job.test"
+    stage = mount / "downloads" / ".dl-import" / "staging" / "job.test"
     dest = mount / "downloads"
     dest.mkdir(parents=True)
     stage.mkdir(parents=True)
@@ -519,14 +519,14 @@ def test_legacy_retry_publish_can_resume_after_quarantine_move(tmp_path):
     mv = mockbin / "mv"
     mv.write_text("""#!/bin/sh
 case "$*" in
-  */.staging/job.*/*) exit 1 ;;
+  */.dl-import/staging/job.*/*) exit 1 ;;
   *) exec /usr/bin/mv "$@" ;;
 esac
 """)
     mv.chmod(0o755)
     first = run_publish_snippet(tmp_path, mount, stage, dest, ["retry.txt"], legacy_retry=True)
     assert first.returncode != 0
-    quarantine = mount / "downloads" / ".staging" / "quarantine" / "job.test" / "retry.txt"
+    quarantine = mount / "downloads" / ".dl-import" / "quarantine" / "job.test" / "retry.txt"
     assert quarantine.read_text() == "old corrupt content"
     assert (stage / "retry.txt").exists()
     mv.unlink()
@@ -882,15 +882,17 @@ def test_s_pick_runs_against_mocked_findmnt_mountpoint_and_df(tmp_path):
 
 def test_s_prepare_runs_and_reports_path_escape(tmp_path):
     volume = _remote_volume(tmp_path)
-    stage = volume / "downloads" / ".staging" / "job.prepare"
+    stage = volume / "downloads" / ".dl-import" / "staging" / "job.prepare"
     dest = volume / "downloads"
     result = _run_remote_bash(
         tmp_path, ri.S_PREPARE, [str(volume), str(stage), str(dest), UUID_A]
     )
     assert result.returncode == 0, result.stderr.decode(errors="replace")
     assert stage.is_dir() and dest.is_dir()
-    assert not (volume / ("." + "dl-import")).exists()
-    assert (dest / ".staging").is_dir()
+    assert not (volume / ".dl-import").exists()
+    assert (dest / ".dl-import" / "staging").is_dir()
+    assert (dest / ".dl-import" / "lock").is_file()
+    assert (dest / ".dl-import" / "rsync.lock").is_file()
 
     outside = tmp_path / "outside-stage"
     outside.mkdir()
@@ -906,7 +908,7 @@ def test_s_prepare_runs_and_reports_path_escape(tmp_path):
 
 def test_s_verify_runs_and_reports_missing_or_special_objects(tmp_path):
     volume = _remote_volume(tmp_path)
-    directory = volume / "downloads" / ".staging" / "job.verify"
+    directory = volume / "downloads" / ".dl-import" / "staging" / "job.verify"
     directory.mkdir(parents=True)
     (directory / "payload.bin").write_bytes(b"verified payload")
     local = tmp_path / "local-job"
@@ -938,17 +940,17 @@ def test_s_verify_runs_and_reports_missing_or_special_objects(tmp_path):
 
 def test_s_cleanup_runs_and_refuses_paths_outside_volume(tmp_path):
     volume = _remote_volume(tmp_path)
-    stage = volume / "downloads" / ".staging" / "job.cleanup"
+    stage = volume / "downloads" / ".dl-import" / "staging" / "job.cleanup"
     stage.mkdir(parents=True)
     (stage / "partial.bin").write_bytes(b"partial")
-    result = _run_remote_bash(tmp_path, ri.S_CLEANUP, [str(volume), str(stage), UUID_A])
+    result = _run_remote_bash(tmp_path, ri.S_CLEANUP, [str(volume), str(stage), str(volume / "downloads"), UUID_A])
     assert result.returncode == 0, result.stderr.decode(errors="replace")
     assert not stage.exists()
 
     outside = tmp_path / "outside-cleanup"
     outside.mkdir()
     (outside / "important.bin").write_bytes(b"keep")
-    escaped = _run_remote_bash(tmp_path, ri.S_CLEANUP, [str(volume), str(outside), UUID_A])
+    escaped = _run_remote_bash(tmp_path, ri.S_CLEANUP, [str(volume), str(outside), str(volume / "downloads"), UUID_A])
     assert escaped.returncode != 0
     assert b"escapes volume" in escaped.stderr
     assert (outside / "important.bin").read_bytes() == b"keep"
