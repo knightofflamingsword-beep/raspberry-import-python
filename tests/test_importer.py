@@ -381,6 +381,30 @@ def test_remote_normalizer_rejects_int64_overflow_and_accepts_leading_zeroes():
     assert rejected.returncode != 0
 
 
+def test_ssh_preserves_empty_and_shell_sensitive_remote_arguments(monkeypatch, tmp_path):
+    cfg = ri.Config(tmp_path)
+    remote = ri.SshRemote(cfg)
+    real_run = subprocess.run
+    seen = {}
+
+    def fake_run(cmd, **kwargs):
+        seen["cmd"] = cmd
+        # Simulate the remote login shell parsing the command string that
+        # OpenSSH sends to the server.
+        return real_run(["bash", "-c", cmd[-1]], **kwargs)
+
+    monkeypatch.setattr(ri.subprocess, "run", fake_run)
+    result = remote._ssh(
+        ["/mnt/test disks/o'hare", "downloads folder", "100", "100", "bmFtZQ==", ""],
+        '[[ $# -eq 6 && "$1" == "/mnt/test disks/o\'hare" && '
+        '"$2" == "downloads folder" && -z "$6" ]] && printf "ARGS_OK\\n"',
+    )
+
+    assert result.returncode == 0, result.stderr.decode(errors="replace")
+    assert result.stdout == b"ARGS_OK\\n"
+    assert seen["cmd"][-1].startswith("bash -s -- ")
+
+
 def test_publish_remote_uses_timeout_and_maps_conflict(monkeypatch, tmp_path):
     cfg = ri.Config(tmp_path)
     remote = ri.SshRemote(cfg)
@@ -394,7 +418,11 @@ def test_publish_remote_uses_timeout_and_maps_conflict(monkeypatch, tmp_path):
     result = remote.publish_remote("/mnt/disk-a", "/mnt/disk-a/.dl-import/staging/job.x",
                                    "/mnt/disk-a/downloads", UUID_A, False, ["one.bin"])
     assert result.kind == "conflict"
-    assert "-w" in seen["cmd"] and seen["cmd"][seen["cmd"].index("-w") + 1] == "30"
+    remote_args = ri.shlex.split(seen["cmd"][-1])
+    assert remote_args[:5] == ["flock", "-w", "30", "-x", "--"]
+    assert remote_args[5:10] == [
+        "/mnt/disk-a/.dl-import/lock", "bash", "-s", "--", "/mnt/disk-a"
+    ]
 
 
 def test_rsync_always_uses_absolute_source_path_for_colon_directory(monkeypatch, tmp_path):
