@@ -47,9 +47,9 @@ python3 raspberry_import.py
 |---|---|---|---|
 | 1. Ordinary file and directory | Create one file and a nested directory tree under IMPORT_SRC_DIR; wait 31 seconds; run python3 raspberry_import.py. | Files appear under the dedicated ri-acceptance-only destination on the test volume; their content matches. With KEEP_LOCAL=1, local job data remains under IMPORT_SRC_DIR/.dl/job.*/. | **NOT RUN — requires physical Pi.** |
 | 2. Interrupted rsync and retry | Create a sufficiently large test file, start the common command, interrupt connectivity to the Pi during rsync, restore connectivity, and run the common command again. | First run reports rsync failure without losing local job data. Second run resumes and completes. No unrelated destination file changes. | **NOT RUN — requires physical Pi and a controlled network interruption.** |
-| 3. Existing destination-name conflict | Before the run, create a file with the same test filename but different contents inside ri-acceptance-only on every eligible test volume. Import a local file with that name. | Import reports a publish conflict. The remote pre-existing contents remain byte-for-byte unchanged; local test data remains in .dl. | **NOT RUN — requires physical Pi.** |
+| 3. Existing destination-name conflict | Before the run, create a file with the same test filename but different contents inside ri-acceptance-only on every eligible test volume. Import a local file with that name. | S_PICK excludes each occupied volume during disk selection. If every eligible volume has that name already, the importer reports: “Нет подходящего диска с нужным запасом свободного места.” It does not reach the publish step. Existing remote contents remain byte-for-byte unchanged; local test data remains in .dl. | **NOT RUN — requires physical Pi.** |
 | 4. Ctrl+C during transfer | Start importing a sufficiently large test file. Once rsync is active, press Ctrl+C in the terminal. Then run the common command again. | First process exits with status 130 and does not leave rsync running. Local job data remains; retry resumes the transfer. | **NOT RUN — requires physical Pi and interactive terminal.** |
-| 5. Spaces, Cyrillic and apostrophes | Create files named 'space name.txt', 'кириллица.txt' and 'it’s a test.txt'; wait 31 seconds; run the common command. | All names arrive unchanged and file contents match. Local copies remain in .dl. | **NOT RUN — requires physical Pi.** |
+| 5. Spaces, Cyrillic and apostrophes | Create files named `space name.txt`, `кириллица.txt` and `it's a test.txt`; wait 31 seconds; run the common command. | All names arrive unchanged and file contents match. Local copies remain in .dl. | **NOT RUN — requires physical Pi.** |
 | 6. Insufficient free space | Add a small new test file, then run with RESERVE_BYTES=9223372036854775807. Restore the normal reserve and rerun. | First run refuses to select a volume and preserves the local job. Second run completes after restoring the reserve. | **NOT RUN — requires physical Pi.** |
 
 ### Suggested file creation commands
@@ -61,7 +61,7 @@ printf 'nested payload\n' > "$IMPORT_SRC_DIR/tree/nested/payload.txt"
 
 printf 'space payload\n' > "$IMPORT_SRC_DIR/space name.txt"
 printf 'Cyrillic payload\n' > "$IMPORT_SRC_DIR/кириллица.txt"
-printf 'apostrophe payload\n' > "$IMPORT_SRC_DIR/it\'s a test.txt"
+printf 'apostrophe payload\n' > "$IMPORT_SRC_DIR/it's a test.txt"
 
 # A larger file for the interruption / Ctrl+C cases:
 dd if=/dev/urandom of="$IMPORT_SRC_DIR/large-test.bin" bs=1M count=512 status=progress
