@@ -680,8 +680,10 @@ for mount in "$base"/*; do
   done
   (( um == 1 )) || continue
   dest_path="$mount/$dldir"
-  stage_root="$dest_path/.staging"
-  [[ ! -L "$dest_path" && ! -L "$stage_root" ]] || continue
+  meta_path="$dest_path/.dl-import"
+  stage_root="$meta_path/staging"
+  [[ ! -L "$dest_path" && ! -L "$meta_path" && ! -L "$stage_root" ]] || continue
+  [[ ! -e "$meta_path" || -d "$meta_path" ]] || continue
   [[ ! -e "$stage_root" || -d "$stage_root" ]] || continue
   clash=0
   for n in "${names[@]}"; do
@@ -690,7 +692,6 @@ for mount in "$base"/*; do
   (( clash )) && continue
   for ps in "$stage_root/"*; do
     [[ -d "$ps" && ! -L "$ps" ]] || continue
-    [[ "$(basename -- "$ps")" == "quarantine" ]] && continue
     for n in "${names[@]}"; do
       if [[ -e "$ps/$n" || -L "$ps/$n" ]]; then clash=1; break; fi
     done
@@ -775,15 +776,29 @@ rd=$(realpath -e -- "$dest")
 case "$rd/" in "$real_mount/"*) ;; *) echo "destination path escapes volume: $dest -> $rd" >&2; exit 1 ;; esac
 du=$(findmnt -n -o UUID --target "$dest" | awk 'NF {print $1; exit}')
 [[ "$du" == "$expected" ]] || { echo "destination path is on a foreign volume: $dest (UUID $du)" >&2; exit 1; }
-staging="$dest/.staging"
-[[ ! -L "$staging" ]] || { echo "staging path is a symlink: $staging" >&2; exit 1; }
+meta="$dest/.dl-import"
+staging="$meta/staging"
+lock="$meta/lock"
+rsync_lock="$meta/rsync.lock"
+[[ ! -L "$meta" && ! -L "$staging" && ! -L "$lock" && ! -L "$rsync_lock" ]] || {
+  echo "symlink in downloads metadata, staging, or lock path on $mount" >&2; exit 1;
+}
+[[ ! -e "$meta" || -d "$meta" ]] || { echo "metadata path is not a directory: $meta" >&2; exit 1; }
 [[ ! -e "$staging" || -d "$staging" ]] || { echo "staging path is not a directory: $staging" >&2; exit 1; }
-[[ "$(dirname -- "$stage")" == "$staging" ]] || { echo "staging job path escapes volume or staging root: $stage" >&2; exit 1; }
-mkdir -p -- "$staging" || { echo "cannot create staging directory: $staging" >&2; exit 1; }
+[[ "$(dirname -- "$stage")" == "$staging" ]] || { echo "staging job path escapes volume or metadata staging root: $stage" >&2; exit 1; }
+mkdir -p -- "$staging" || { echo "cannot create metadata/staging directory: $staging" >&2; exit 1; }
+rm=$(realpath -e -- "$meta")
+case "$rm/" in "$rd/"*) ;; *) echo "metadata path escapes downloads: $meta -> $rm" >&2; exit 1 ;; esac
+mu=$(findmnt -n -o UUID --target "$meta" | awk 'NF {print $1; exit}')
+[[ "$mu" == "$expected" ]] || { echo "metadata path is on a foreign volume: $meta (UUID $mu)" >&2; exit 1; }
 rs=$(realpath -e -- "$staging")
-case "$rs/" in "$rd/"*) ;; *) echo "staging path escapes destination: $staging -> $rs" >&2; exit 1 ;; esac
+case "$rs/" in "$rm/"*) ;; *) echo "staging path escapes metadata directory: $staging -> $rs" >&2; exit 1 ;; esac
 su=$(findmnt -n -o UUID --target "$staging" | awk 'NF {print $1; exit}')
 [[ "$su" == "$expected" ]] || { echo "staging path is on a foreign volume: $staging (UUID $su)" >&2; exit 1; }
+[[ -f "$lock" || ! -e "$lock" ]] || { echo "invalid publication lock path: $lock" >&2; exit 1; }
+[[ -f "$rsync_lock" || ! -e "$rsync_lock" ]] || { echo "invalid rsync lock path: $rsync_lock" >&2; exit 1; }
+: >> "$lock"
+: >> "$rsync_lock"
 [[ ! -L "$stage" ]] || { echo "staging job path is a symlink: $stage" >&2; exit 1; }
 [[ ! -e "$stage" || -d "$stage" ]] || { echo "staging job path is not a directory: $stage" >&2; exit 1; }
 mkdir -p -- "$stage" || { echo "cannot create staging job directory: $stage" >&2; exit 1; }
@@ -828,26 +843,33 @@ mountpoint -q "$mount" || { echo "not a mounted volume: $mount" >&2; exit 1; }
 actual=$(findmnt -n -o UUID --target "$mount" | awk 'NF {print $1; exit}')
 [[ "$actual" == "$expected" ]] || { echo "foreign volume: expected UUID $expected, found $actual at $mount" >&2; exit 1; }
 real_mount=$(realpath -e -- "$mount")
-staging="$dest/.staging"
-[[ ! -L "$stage" && ! -L "$dest" && ! -L "$staging" ]] || { echo "publish stage, staging root, or destination is a symlink" >&2; exit 1; }
-[[ "$(dirname -- "$stage")" == "$staging" ]] || { echo "publish path escapes volume or staging root: $stage" >&2; exit 1; }
-for path in "$stage" "$dest" "$staging"; do
+meta="$dest/.dl-import"
+staging="$meta/staging"
+lock="$meta/lock"
+[[ ! -L "$stage" && ! -L "$dest" && ! -L "$meta" && ! -L "$staging" && ! -L "$lock" ]] || {
+  echo "publish stage, metadata, lock, or destination is a symlink" >&2; exit 1;
+}
+[[ "$(dirname -- "$stage")" == "$staging" ]] || { echo "publish path escapes volume or downloads/.dl-import/staging: $stage" >&2; exit 1; }
+for path in "$stage" "$dest" "$meta" "$staging"; do
   rp=$(realpath -e -- "$path") || { echo "publish path does not exist: $path" >&2; exit 1; }
   case "$rp/" in "$real_mount/"*) ;; *) echo "publish path escapes volume: $path -> $rp" >&2; exit 1 ;; esac
   pu=$(findmnt -n -o UUID --target "$path" | awk 'NF {print $1; exit}')
   [[ "$pu" == "$expected" ]] || { echo "publish path is on a foreign volume: $path (UUID $pu)" >&2; exit 1; }
 done
+real_meta=$(realpath -e -- "$meta")
 real_staging=$(realpath -e -- "$staging")
 real_stage=$(realpath -e -- "$stage")
+case "$real_meta/" in "$real_mount/"*) ;; *) echo "metadata path escapes volume: $meta -> $real_meta" >&2; exit 1 ;; esac
+case "$real_staging/" in "$real_meta/"*) ;; *) echo "staging path escapes metadata directory: $staging -> $real_staging" >&2; exit 1 ;; esac
 case "$real_stage/" in "$real_staging/"*) ;; *) echo "publish stage escapes staging root: $stage -> $real_stage" >&2; exit 1 ;; esac
-quarantine="$staging/quarantine/$(basename -- "$stage")"
+quarantine="$meta/quarantine/$(basename -- "$stage")"
 if [[ "$legacy_retry" == 1 ]]; then
-  [[ ! -L "$staging/quarantine" ]] || { echo "quarantine path is a symlink" >&2; exit 1; }
-  [[ ! -e "$staging/quarantine" || -d "$staging/quarantine" ]] || { echo "quarantine path is not a directory" >&2; exit 1; }
+  [[ ! -L "$meta/quarantine" ]] || { echo "quarantine path is a symlink" >&2; exit 1; }
+  [[ ! -e "$meta/quarantine" || -d "$meta/quarantine" ]] || { echo "quarantine path is not a directory" >&2; exit 1; }
   mkdir -p -- "$quarantine" || { echo "cannot create quarantine path: $quarantine" >&2; exit 1; }
   [[ ! -L "$quarantine" ]] || { echo "quarantine path is a symlink: $quarantine" >&2; exit 1; }
   rq=$(realpath -e -- "$quarantine")
-  case "$rq/" in "$real_staging/"*) ;; *) echo "quarantine path escapes staging root: $quarantine -> $rq" >&2; exit 1 ;; esac
+  case "$rq/" in "$real_meta/"*) ;; *) echo "quarantine path escapes metadata directory: $quarantine -> $rq" >&2; exit 1 ;; esac
   qu=$(findmnt -n -o UUID --target "$quarantine" | awk 'NF {print $1; exit}')
   [[ "$qu" == "$expected" ]] || { echo "quarantine path is on a foreign volume: $quarantine (UUID $qu)" >&2; exit 1; }
 fi
@@ -881,27 +903,33 @@ sync -f "$dest" 2>/dev/null || sync
 
 S_CLEANUP = r"""
 set -euo pipefail
-mount="$1"; stage="$2"; expected="$3"
+mount="$1"; stage="$2"; dest="$3"; expected="$4"
 mountpoint -q "$mount" || { echo "not a mounted volume: $mount" >&2; exit 1; }
 actual=$(findmnt -n -o UUID --target "$mount" | awk 'NF {print $1; exit}')
 [[ "$actual" == "$expected" ]] || { echo "foreign volume: expected UUID $expected, found $actual at $mount" >&2; exit 1; }
-staging_root=$(dirname -- "$stage")
-[[ "$(basename -- "$staging_root")" == ".staging" ]] || { echo "cleanup staging path escapes volume or is not in a .staging directory: $stage" >&2; exit 1; }
-[[ ! -L "$stage" && ! -L "$staging_root" && -d "$stage" && -d "$staging_root" ]] || {
-  echo "cleanup stage or staging root is missing, unsafe, or not a directory" >&2; exit 1;
+meta="$dest/.dl-import"
+staging_root="$meta/staging"
+[[ "$(dirname -- "$stage")" == "$staging_root" ]] || { echo "cleanup path escapes volume or downloads/.dl-import/staging: $stage" >&2; exit 1; }
+[[ ! -L "$dest" && ! -L "$meta" && ! -L "$staging_root" && ! -L "$stage" &&
+   -d "$dest" && -d "$meta" && -d "$staging_root" && -d "$stage" ]] || {
+  echo "cleanup downloads, metadata, or staging path is missing or unsafe" >&2; exit 1;
 }
 real_mount=$(realpath -e -- "$mount")
+real_dest=$(realpath -e -- "$dest")
+real_meta=$(realpath -e -- "$meta")
 real_staging=$(realpath -e -- "$staging_root")
 rs=$(realpath -e -- "$stage")
-case "$real_staging/" in "$real_mount/"*) ;; *) echo "cleanup staging root escapes volume: $staging_root -> $real_staging" >&2; exit 1 ;; esac
+case "$real_dest/" in "$real_mount/"*) ;; *) echo "cleanup downloads path escapes volume: $dest -> $real_dest" >&2; exit 1 ;; esac
+case "$real_meta/" in "$real_dest/"*) ;; *) echo "cleanup metadata path escapes downloads: $meta -> $real_meta" >&2; exit 1 ;; esac
+case "$real_staging/" in "$real_meta/"*) ;; *) echo "cleanup staging path escapes metadata: $staging_root -> $real_staging" >&2; exit 1 ;; esac
 case "$rs/" in "$real_staging/"*) ;; *) echo "cleanup path escapes staging root: $stage -> $rs" >&2; exit 1 ;; esac
-for path in "$staging_root" "$stage"; do
+for path in "$dest" "$meta" "$staging_root" "$stage"; do
   su=$(findmnt -n -o UUID --target "$path" | awk 'NF {print $1; exit}')
   [[ "$su" == "$expected" ]] || { echo "cleanup path is on a foreign volume: $path (UUID $su)" >&2; exit 1; }
 done
 rm -rf -- "$stage"
-rmdir -- "$staging_root/quarantine/$(basename -- "$stage")" 2>/dev/null || true
-rmdir -- "$staging_root/quarantine" 2>/dev/null || true
+rmdir -- "$meta/quarantine/$(basename -- "$stage")" 2>/dev/null || true
+rmdir -- "$meta/quarantine" 2>/dev/null || true
 """
 
 
@@ -1031,7 +1059,7 @@ class SshRemote:
 
     def publish_remote(self, mount: str, stage: str, dest: str, uuid: str,
                        legacy_retry: bool, names: list[str]) -> PublishResult:
-        lock = f"{dest}/.staging"
+        lock = f"{dest}/.dl-import/lock"
         remote_command = shlex.join([
             "flock", "-w", "30", "-x", "--", lock,
             "bash", "-s", "--", mount, stage, dest, uuid,
@@ -1048,7 +1076,7 @@ class SshRemote:
         return PublishResult("error", detail)
 
     def cleanup_remote_stage(self, mount: str, stage: str, uuid: str) -> bool:
-        r = self._ssh([mount, stage, uuid], S_CLEANUP)
+        r = self._ssh([mount, stage, f"{mount}/{self.cfg.remote_download_dir}", uuid], S_CLEANUP)
         return self._remember("Очистка удалённого staging (S_CLEANUP)", r)
 
     def rsync_transfer(self, job: Path, mount: str, stage: str, uuid: str) -> bool:
@@ -1099,7 +1127,7 @@ class SshRemote:
 
 
 def rsync_remote_wrapper(mount: str, uuid: str, download_dir: str = "downloads") -> str:
-    lock = f"{mount}/{download_dir}/.staging"
+    lock = f"{mount}/{download_dir}/.dl-import/rsync.lock"
     return (f"cd -- {shlex.quote(mount)} && "
             f"test \"$(findmnt -n -o UUID --target .)\" = {shlex.quote(uuid)} && "
             f"flock -n {shlex.quote(lock)} rsync")
@@ -1216,7 +1244,7 @@ class Importer:
             return False
         mount = f"{self.cfg.remote_base}/{disk}"
         dest = f"{mount}/{self.cfg.remote_download_dir}"
-        stage = f"{dest}/.staging/{name}"
+        stage = f"{dest}/.dl-import/staging/{name}"
         legacy_retry = state.legacy_retry
         log("\n========================================")
         log(f"Задание: {name}\nРазмер: {size} байт\nТом: {disk} (UUID {uuid})")
