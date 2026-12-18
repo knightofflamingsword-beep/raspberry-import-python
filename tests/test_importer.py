@@ -401,7 +401,7 @@ def test_ssh_preserves_empty_and_shell_sensitive_remote_arguments(monkeypatch, t
     )
 
     assert result.returncode == 0, result.stderr.decode(errors="replace")
-    assert result.stdout == b"ARGS_OK\\n"
+    assert result.stdout == b"ARGS_OK\n"
     assert seen["cmd"][-1].startswith("bash -s -- ")
 
 
